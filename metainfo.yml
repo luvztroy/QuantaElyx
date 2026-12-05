@@ -1,0 +1,8 @@
+id: quanta
+name: Quanta!
+description: "Tweak it like we intended!"
+author: "@luvztroy"
+version: "1.0.0"
+icon: luvztroyIcons/0
+min_version: "13.1.1"
+sdk_version: ">=1.4.5.3"
