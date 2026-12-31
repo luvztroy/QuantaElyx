@@ -1,162 +1,177 @@
-import os
+import json
 import threading
-import time
-from collections import deque
-
-TAG = "Quanta!"
 
 lock = threading.Lock()
-debugEnabled = False
 pluginRef = None
-errorLines = deque(maxlen=50)
-crashRecords = deque(maxlen=20)
-logLines = deque(maxlen=20000)
-logPath = None
-MAX_FILE_BYTES = 1000000
-TRUNC_KEEP_BYTES = 500000
-LOG_MAX_AGE_SEC = 86400
+crashCallback = None
+pendingCrash = None
+debugEnabled = False
+disabled = False
+loading = False
+bootstrap = []
+CRASH_SKIP_PREFIXES = ("[community]", "[crashreport]", "[dexstore]", "[dexsheet]")
 
 
-def init(plugin):
-    global pluginRef
-    with lock:
-        pluginRef = plugin
-
-
-def clear():
-    global pluginRef
-    with lock:
-        pluginRef = None
-
-
-def setDebug(enabled):
-    global debugEnabled
-    with lock:
-        debugEnabled = bool(enabled)
-
-
-def logFile():
-    global logPath
-    if logPath is not None:
-        return logPath
+def javaLog(name, sig=(), *args):
+    global loading
+    if loading:
+        raise RuntimeError("log bridge loading")
+    loading = True
     try:
-        from file_utils import get_files_dir
-        base = get_files_dir()
-        if not base:
-            return None
-        d = os.path.join(base, "quanta")
-        os.makedirs(d, exist_ok=True)
-        logPath = os.path.join(d, "logs.txt")
-        oldPath = os.path.join(d, "latestlog.txt")
-        if os.path.exists(oldPath) and not os.path.exists(logPath):
-            try:
-                os.rename(oldPath, logPath)
-            except Exception:
-                pass
-        return logPath
-    except Exception:
-        return None
+        from core.javaClient import javaCall
+        result = javaCall("com.quanta.core.QuantaLog", name, sig, *args)
+        if bootstrap:
+            lines = bootstrap[:]
+            del bootstrap[:]
+            for level, msg in lines:
+                javaCall("com.quanta.core.QuantaLog", "emitRaw",
+                         ("java.lang.String", "java.lang.String"), level, msg)
+        return result
+    finally:
+        loading = False
 
 
-def deleteIfStale(path):
-    try:
-        if os.path.exists(path) and time.time() - os.path.getmtime(path) > LOG_MAX_AGE_SEC:
-            os.remove(path)
-    except Exception:
-        pass
+def setCrashCallback(cb):
+    global crashCallback
+    crashCallback = cb
 
 
-def appendFile(lines):
-    try:
-        path = logFile()
-        if path is None:
+def takePendingCrash():
+    global pendingCrash
+    with lock:
+        pending = pendingCrash
+        pendingCrash = None
+    return pending
+
+
+def noteCrash(errorLine):
+    global pendingCrash
+    with lock:
+        cb = crashCallback
+        if cb is None:
+            pendingCrash = errorLine
             return
-        deleteIfStale(path)
-        if os.path.exists(path) and os.path.getsize(path) > MAX_FILE_BYTES:
-            with open(path, "rb") as f:
-                f.seek(-TRUNC_KEEP_BYTES, os.SEEK_END)
-                tail = f.read()
-            with open(path, "wb") as f:
-                f.write(b"[log rotated]\n")
-                f.write(tail)
-        with open(path, "a", encoding="utf-8") as f:
-            for line in lines:
-                f.write(line + "\n")
+    try:
+        cb(errorLine)
     except Exception:
         pass
 
 
-def getLogLines():
-    with lock:
-        return list(logLines)
-
-
-def getLogPath():
-    return logFile()
-
-
-def clearLog():
-    with lock:
-        logLines.clear()
-        errorLines.clear()
-        crashRecords.clear()
+def debugLog(text):
+    if pluginRef:
         try:
-            path = logFile()
-            if path is not None:
-                with open(path, "w", encoding="utf-8") as f:
-                    f.write("")
-        except Exception:
-            pass
-
-
-def emit(level, msg):
-    with lock:
-        plugin = pluginRef
-        debug = debugEnabled
-    stamp = time.strftime("%H:%M:%S", time.localtime())
-    line = f"{stamp} [{level}] {msg}"
-    with lock:
-        logLines.append(line)
-        if level == "ERROR":
-            errorLines.append((time.time(), msg))
-        appendFile([line])
-    if not debug:
-        return
-    text = f"[{TAG}][{level}] {msg}"
-    if plugin:
-        try:
-            plugin.log(text)
+            pluginRef.log(text)
             return
         except Exception:
             pass
     print(text)
 
 
-def recordCrash(label, exc):
-    import traceback
+def init(plugin):
+    global pluginRef, disabled
+    pluginRef = plugin
+    disabled = False
     try:
-        tb = traceback.format_exc()
+        javaLog("initLog")
     except Exception:
-        tb = ""
-    stamp = time.strftime("%H:%M:%S", time.localtime())
-    line = f"{stamp} [CRASH] {label}: {exc}"
+        pass
+
+
+def clear():
+    global pluginRef, crashCallback, pendingCrash, debugEnabled, disabled
+    try:
+        javaLog("stopFlusher")
+    except Exception:
+        pass
+    pluginRef = None
+    crashCallback = None
+    pendingCrash = None
+    debugEnabled = False
+    disabled = True
     with lock:
-        crashRecords.append({"time": time.time(), "label": label, "exc": str(exc), "tb": tb})
-        logLines.append(line)
-        fileLines = [line]
-        if tb:
-            fileLines.extend(tb.rstrip("\n").split("\n"))
-        appendFile(fileLines)
+        del bootstrap[:]
+
+
+def setDebug(enabled):
+    global debugEnabled
+    debugEnabled = bool(enabled)
+    try:
+        javaLog("setDebug", ("boolean",), debugEnabled)
+    except Exception:
+        pass
+
+
+def emit(level, msg):
+    if disabled:
+        return
+    try:
+        javaLog("emitRaw", ("java.lang.String", "java.lang.String"),
+                str(level), str(msg))
+        return
+    except Exception:
+        pass
+    with lock:
+        bootstrap.append((str(level), str(msg)))
+        del bootstrap[:-20000]
+    if level in ("ERROR", "CRASH") and not str(msg).startswith(CRASH_SKIP_PREFIXES):
+        import time
+        noteCrash(f"{time.strftime('%H:%M:%S')} [{level}] {msg}")
+    if debugEnabled:
+        debugLog(f"[Quanta!][{level}] {msg}")
+
+
+def flushLog():
+    try:
+        javaLog("flush")
+    except Exception:
+        pass
+
+
+def logFile():
+    try:
+        return str(javaLog("logFilePath") or "") or None
+    except Exception:
+        return None
+
+
+def getLogLines():
+    try:
+        return json.loads(str(javaLog("logLinesJson")))
+    except Exception:
+        return [f"[{level}] {msg}" for level, msg in bootstrap]
 
 
 def getErrorLines():
-    with lock:
-        return list(errorLines)
+    try:
+        return [tuple(pair) for pair in json.loads(str(javaLog("errorLinesJson")))]
+    except Exception:
+        return []
 
 
 def getCrashRecords():
+    return []
+
+
+def disable():
+    global disabled
+    disabled = True
     with lock:
-        return list(crashRecords)
+        del bootstrap[:]
+    try:
+        javaLog("disable")
+    except Exception:
+        pass
+
+
+def clearLog():
+    global disabled
+    disabled = False
+    with lock:
+        del bootstrap[:]
+    try:
+        javaLog("clearLog")
+    except Exception:
+        pass
 
 
 def d(msg):
@@ -173,3 +188,12 @@ def w(msg):
 
 def e(msg):
     emit("ERROR", msg)
+
+
+def qdexLog(msg, error=False):
+    (e if error else i)(msg)
+    try:
+        from android_utils import log
+        log(msg)
+    except Exception:
+        pass

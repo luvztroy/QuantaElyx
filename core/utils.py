@@ -1,50 +1,20 @@
-import json
-import os
-import socket
-from urllib.parse import urlparse
+import base64
 
-from core.qlog import e
+from core.qlog import i
 
-_localeCache = {}
-_cachedLang = None
+cachedLang = None
+assetFailures = {}
 
 
 def clearCachedLanguage():
-    global _cachedLang
-    _cachedLang = None
-
-
-def _loadLocale(locale):
-    if locale in _localeCache:
-        return _localeCache[locale]
-    data = {}
-    try:
-        from core.dexstore import localePath
-        path = localePath(locale)
-        if path:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-    except Exception:
-        data = {}
-    _localeCache[locale] = data
-    return data
-
-
-def isOnline(target):
-    try:
-        host = urlparse(target).hostname if "://" in target else target
-        if not host:
-            return False
-        socket.getaddrinfo(host, 443)
-        return True
-    except OSError:
-        return False
+    global cachedLang
+    cachedLang = None
 
 
 def selectedLanguage():
-    global _cachedLang
-    if _cachedLang is not None:
-        return _cachedLang
+    global cachedLang
+    if cachedLang is not None:
+        return cachedLang
     try:
         from base_plugin import PluginsController
         from hook_utils import get_private_field
@@ -52,9 +22,10 @@ def selectedLanguage():
         prefs = get_private_field(PluginsController.getInstance(), "preferences")
         prefLang = prefs.getString("plugin_setting_quanta_selected_language", None)
         if prefLang:
-            _cachedLang = prefLang
+            cachedLang = prefLang
             return prefLang
-        return LocaleController.getInstance().getCurrentLocaleInfo().getLangCode()
+        cachedLang = LocaleController.getInstance().getCurrentLocaleInfo().getLangCode()
+        return cachedLang
     except Exception:
         return "en"
 
@@ -62,13 +33,45 @@ def selectedLanguage():
 def getString(key, default=None):
     fallback = default if default is not None else key
     try:
-        lang = selectedLanguage()
-        val = _loadLocale(lang).get(key)
-        if val is None and lang != "en":
-            val = _loadLocale("en").get(key)
-        if val is None:
-            return fallback
-        return val
+        from core.javaClient import javaCall
+        value = javaCall("com.quanta.core.QuantaDexLoader", "strByKey",
+                         ("java.lang.String", "java.lang.String"), key, fallback)
+        return fallback if value is None else str(value)
     except Exception as ex:
-        e(f"getString failed for {key}: {ex}")
+        i(f"[strings] getString deferred, dex not ready key={key}: {ex}")
         return fallback
+
+
+assetCache = {}
+
+
+def assetBase64(name):
+    value = assetCache.get(name)
+    if value is None:
+        if name in assetFailures:
+            raise assetFailures[name]
+        try:
+            from elyx import assets
+            data = assets[name].content_bytes()
+        except Exception:
+            try:
+                from core.javaClient import javaCall
+                path = javaCall("com.quanta.core.QuantaDexLoader", "assetPath",
+                                ("java.lang.String",), name)
+                with open(str(path), "rb") as f:
+                    data = f.read()
+            except Exception as ex:
+                assetFailures[name] = ex
+                raise
+        raw = data if isinstance(data, bytes) else str(data).encode("utf-8")
+        value = assetCache[name] = base64.b64encode(raw).decode("ascii")
+    return value
+
+
+def clearCaches():
+    global cachedLang
+    cachedLang = None
+    count = len(assetCache)
+    assetCache.clear()
+    assetFailures.clear()
+    i(f"[memory] utils caches cleared assets={count}")

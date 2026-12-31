@@ -1,891 +1,696 @@
-import functools
-import json
-from typing import Any, List
+import core.killswitch as killswitchLocal
+
+killswitchLocal.check_or_raise()
+loadDone = killswitchLocal.arm_watchdog()
+
+import json, threading, time
+
 from core.lru import SyncLRU
 
 from base_plugin import BasePlugin
 import store as settings
-from ui.settings import Header, Custom, Text
+from ui.settings import Text
 
 import core.qlog as qlog
 import core.const as const
-from core.const import __version__
-from core.resources import Cleanup
-from core.migration import migrateLegacy
-from core.utils import getString
+from core.const import __version__, __build__
 
-from tweaks.settingsUi import SettingsPages
-from tweaks.hookSetup import HookSetup
+from core.javaClient import javaCall
+from quanta.clientApis import ClientApis
 from quanta.pluginEngine import PluginEngine
-from quanta.settings import AppSettings
-import quanta.messageMenu as messageMenuMod
 
+plugin = None
+sentinel = object()
 
-class QuantaPlugin(BasePlugin, SettingsPages, PluginEngine, AppSettings, HookSetup):
+def lazyCall(module, name, *args):
+    return getattr(__import__(module, fromlist=[name]), name)(*args)
+
+def nativeLog(level, msg):
+    qlog.emit(str(level), str(msg))
+
+def nativeDebugLog(text):
+    qlog.debugLog(str(text))
+
+def nativeCrashLog(line):
+    qlog.noteCrash(str(line))
+
+def nativeQdexLog(msg, error=False):
+    qlog.qdexLog(str(msg), bool(error))
+
+def queueStartupTelemetry(bucket, loadFailed):
+    try:
+        from core.javaClient import call, initClass
+        call(initClass("com.quanta.core.QuantaServerConfig$Telemetry"), "event",
+             ("java.lang.String", "java.lang.String", "java.lang.String",
+              "java.lang.String", "int"),
+             "startup_result", "failed" if loadFailed else "ok",
+             loadFailed, bucket, 0)
+        qlog.i("[telemetry] startup queued")
+    except Exception as ex:
+        qlog.i(f"[telemetry] init waiting, dex not ready: {ex}")
+
+def nativeDexReady(kind, arg=""):
+    kind = str(kind)
+    arg = "" if arg is None else str(arg)
+    if kind == "hooks":
+        if plugin is not None:
+            plugin.deferredHookInstall(int(arg or 0))
+    elif kind == "nativeSettings":
+        from android_utils import run_on_ui_thread
+        from tweaks.nativeSettings import clearWaiting, openNativeSettings
+        clearWaiting()
+        generation = const.lifecycleGeneration
+        def openSettings():
+            if const.lifecycleCurrent(generation):
+                openNativeSettings(None, arg or None)
+            else:
+                qlog.i("[memory] native settings dex-ready stale skipped")
+        run_on_ui_thread(openSettings)
+    elif kind in ("nativeSettingsTimeout", "nativeSettingsFailed"):
+        qlog.e(f"[native_settings] dex {kind} bulletin shown")
+        try:
+            from tweaks.nativeSettings import clearWaiting
+            clearWaiting()
+        except Exception:
+            pass
+        try:
+            from ui.bulletin import BulletinHelper
+            from core.utils import getString
+            def _retryDex():
+                qlog.i("[native_settings] dex retry tapped")
+                from core.sheets import ensureDexWithSheet
+                import threading
+                threading.Thread(target=ensureDexWithSheet, daemon=True).start()
+            from org.telegram.messenger import R as R_tg
+            BulletinHelper.show_with_button(
+                getString("dex_download_failed", "Download failed"),
+                R_tg.raw.info,
+                getString("dex_setup_retry", "Retry"), _retryDex)
+        except Exception as ex:
+            qlog.e(f"[native_settings] dex failed bulletin failed: {ex}")
+    elif kind == "telemetry":
+        bucket, _, failed = arg.partition("|")
+        qlog.i("[telemetry] dex ready, init now")
+        queueStartupTelemetry(bucket or "gt10s", failed)
+
+def nativeDexProgress(doneBytes, total, name, doneFiles, count):
+    javaCall("com.quanta.core.QuantaDexSheet", "progress",
+             ("long", "long", "java.lang.String", "int", "int"),
+             int(doneBytes), int(total), str(name or ""), int(doneFiles), int(count))
+
+flushLog = qlog.flushLog
+
+def nativeSheetAction(token, action, value):
+    lazyCall("core.sheets", "handleAction", str(token), str(action),
+             "" if value is None else str(value))
+
+def hookNames(dexName, fqcn, label):
+    names = set()
+    try:
+        cls = plugin.dexClass(dexName, fqcn)
+        if cls is not None:
+            for name in cls.getMethod("hookNames").invoke(None):
+                names.add(str(name))
+    except Exception as ex:
+        if "dex not ready" in str(ex):
+            qlog.d(f"[hooks] {label} hook names deferred: {ex}")
+        else:
+            qlog.e(f"[hooks] {label} hook names failed: {ex}")
+    return names
+
+def dexReady():
+    ready = lazyCall("core.dexloader", "isReady", const.dex)
+    if not ready:
+        qlog.d(f"[hooks] dex deferred: {const.dex} not ready")
+    return ready
+
+def nativeHookNames():
+    if plugin is None:
+        return ""
+    names = set()
+    if not dexReady():
+        return "\n".join(sorted(names))
+    names |= hookNames("hooks.dex", "com.quanta.hooks.QuantaJavaHooks", "java")
+    names |= hookNames("gates.dex", "com.quanta.permissions.gates.QuantaGates", "gate")
+    return "\n".join(sorted(names))
+
+def nativeInstallPromptAllowed():
+    import quanta.permissions as perms
+    allowed = (not perms.masterOn()) and bool(settings.get(perms.INSTALL_WARN_KEY, True))
+    if not perms.masterOn() and not allowed:
+        qlog.i("[permissions] install bulletin skipped already shown")
+    return allowed
+
+def nativeInstallPrompt(iconPack, iconIndex, filePath):
+    import quanta.permissions as perms
+    from core.utils import getString
+    filePath = str(filePath)
+    qlog.i("[permissions] install bulletin tap file=" + filePath.rsplit("/", 1)[-1])
+
+    def onEnable():
+        qlog.i("[permissions] install bulletin enable tapped")
+        try:
+            if plugin is not None:
+                plugin.applyMasterEnabled(True)
+            qlog.i("[permissions] install bulletin enable success")
+        except Exception as ex:
+            qlog.e(f"[permissions] install bulletin enable failed: {ex}")
+        installPromptResult("Continue", filePath)
+
+    try:
+        settings.set(perms.INSTALL_WARN_KEY, False)
+        from org.telegram.messenger import R as R_tg
+        from ui.bulletin import BulletinHelper
+        BulletinHelper.show_with_button(
+            getString("perm_install_title", "Permissions are disabled"),
+            R_tg.raw.info,
+            getString("perm_install_enable", "Enable"),
+            onEnable)
+        qlog.i("[permissions] install bulletin shown once")
+    except Exception as ex:
+        qlog.e(f"[permissions] install bulletin failed: {ex}")
+        installPromptResult("Continue", filePath)
+
+def installPromptResult(action, filePath):
+    if plugin is None:
+        return
+    try:
+        cls = plugin.dexClass("hooks.dex", "com.quanta.hooks.QuantaJavaHooks")
+        if cls is None:
+            return
+        lazyCall("core.javaClient", "call", cls, f"installPrompt{action}",
+                 ("java.lang.String",), str(filePath))
+    except Exception as ex:
+        qlog.e(f"[hooks_backup] prompt {action.lower()} failed: {ex}")
+
+def nativeApplyHooks():
+    if plugin is not None:
+        plugin.applyHooks()
+
+def nativeDownloadProgress(done, total):
+    import core.tgdownload as tgdownload
+    callback = tgdownload.progressCallback
+    if callback is not None:
+        callback(int(done), int(total))
+
+def nativeShowUpdateSheet():
+    return lazyCall("core.sheets", "showUpdateSheet", plugin, True, None)
+
+def nativeRestartToggleChanged(value):
+    if plugin is not None:
+        plugin.onRestartToggleChanged(bool(value))
+
+def nativeSavedChatChanged(chatId, name):
+    qlog.d(f"[custom_saved] did={chatId} name={name}")
+    settings.set("custom_saved_chat_id", int(chatId))
+    settings.set("custom_saved_chat_name", str(name))
+
+def nativeVersionText():
+    return f"Quanta! {__version__} ({__build__})"
+
+def nativeGatePid():
+    return plugin.gateAttributedPid() if plugin is not None else ""
+
+def nativePermSinkState():
+    try:
+        import quanta.permissions as perms
+        return ",".join(perms.repairSinks())
+    except Exception as ex:
+        qlog.e(f"[permv2] sink state failed: {ex}")
+        return ""
+
+def nativeMasterSync(enabled):
+    if plugin is not None:
+        plugin.masterSync(bool(enabled))
+
+def nativeDebugAction(action, activity=None):
+    if plugin is None:
+        return
+    if str(action) == "reportBug":
+        from quanta.crashReport import reportBugSheet
+        reportBugSheet()
+    elif str(action).startswith("reportBugAddInfo:"):
+        from quanta.crashReport import addInfoSheet
+        parts = str(action).split(":", 3)
+        addInfoSheet(parts[1] if len(parts) > 1 else "",
+                     parts[2] if len(parts) > 2 else "open",
+                     parts[3] if len(parts) > 3 else "")
+
+def nativeHookResults():
+    if plugin is None:
+        return "{}"
+    if not dexReady():
+        return "{}"
+    names = hookNames("hooks.dex", "com.quanta.hooks.QuantaJavaHooks", "java")
+    return json.dumps({str(k): True for k in sorted(names)})
+
+def nativeLoadedAt():
+    value = getattr(plugin, "quantaLoadedAt", None)
+    return "" if value is None else str(value)
+
+def nativeDexLoaded():
+    try:
+        from core.dexloader import loadedDexNames
+        return loadedDexNames()
+    except Exception:
+        return "[]"
+
+def nativeLogData():
+    return json.dumps({"crashes": qlog.getCrashRecords(),
+                       "errors": qlog.getErrorLines()})
+
+def nativeLogLines():
+    return "\n".join(qlog.getLogLines())
+
+nativeClearLogs = qlog.clearLog
+
+def nativeWipeLocalData():
+    settings.clear()
+    qlog.disable()
+    return "cleared"
+
+def nativeResetWithUndo():
+    if plugin is not None:
+        plugin.resetWithUndo()
+
+def nativeClearCachedLanguage():
+    lazyCall("core.utils", "clearCachedLanguage")
+
+def nativeOpenSettings(alias=None):
+    from tweaks.nativeSettings import openNativeSettings
+    target = str(alias) if alias else None
+    openNativeSettings(None, target)
+
+def nativeString(key, default=None):
+    return lazyCall("core.utils", "getString", str(key), default)
+
+def nativeBulletin(kind, text):
+    from ui.bulletin import BulletinHelper
+    if kind == "error":
+        BulletinHelper.show_error(str(text))
+    elif kind == "success":
+        BulletinHelper.show_success(str(text))
+    else:
+        BulletinHelper.show_info(str(text))
+
+def nativeRemoteConfig(username, channelId):
+    return json.dumps(lazyCall("core.tgdownload", "fetchRemoteConfig",
+                               str(username), int(channelId)))
+
+def nativeConfigFetched(notify):
+    callback = getattr(plugin, "configChangedCallback", None)
+    if notify and callback:
+        try:
+            callback()
+        except Exception as ex:
+            qlog.e(f"[config] callback failed: {ex}")
+
+restartHandler = None
+restartRunnable = None
+updateTimer = None
+
+def cancelCloudRestart():
+    global restartHandler, restartRunnable
+    try:
+        if restartHandler is not None and restartRunnable is not None:
+            restartHandler.removeCallbacks(restartRunnable)
+    except Exception:
+        pass
+    restartHandler = None
+    restartRunnable = None
+
+def nativeCloudRestart():
+    global restartHandler, restartRunnable
+    from android.os import Handler, Looper
+    from elyx import Runnable
+
+    generation = const.lifecycleGeneration
+    def doRestart():
+        if not const.lifecycleCurrent(generation):
+            qlog.i("[memory] cloud restart stale skipped")
+            return
+        try:
+            lazyCall("core.sheets", "getRestartApp")()
+        except Exception as ex:
+            qlog.e(f"[PluginEngine] restart failed: {ex}")
+
+    cancelCloudRestart()
+    handler = Handler(Looper.getMainLooper())
+    runnable = Runnable(doRestart)
+    restartHandler = handler
+    restartRunnable = runnable
+    handler.postDelayed(runnable, 1500)
+
+def nativeResolveUpdate(channel, tag):
+    return lazyCall("quanta.updater", "resolveUpdate", channel, tag)
+
+def nativeChangelog(textMsgId):
+    return lazyCall("quanta.updater", "changelogFor", textMsgId)
+
+def nativeDownloadUpdate(tmpPath, hasProgress):
+    return lazyCall("quanta.updater", "downloadUpdate", str(tmpPath), bool(hasProgress))
+
+def nativeUpdateCheckResult(newer, failed, showOnLoad):
+    lazyCall("quanta.updater", "updateCheckResult",
+             bool(newer), bool(failed), bool(showOnLoad))
+
+def nativeUpdatePreview():
+    lazyCall("quanta.updater", "updatePreview")
+
+def nativeUpdateProgress(done, total):
+    lazyCall("quanta.updater", "updateProgress", int(done), int(total))
+
+def nativeUpdateFinished(ok):
+    lazyCall("quanta.updater", "updateFinished", bool(ok))
+
+def nativeChangelogEntities():
+    return lazyCall("quanta.updater", "changelogEntities")
+
+def nativePluginCall(name, arg1=None, arg2=None):
+    if plugin is None:
+        raise RuntimeError(f"plugin call {name} failed: no plugin instance")
+    method = getattr(plugin, str(name))
+    if arg2 is not None:
+        return method(arg1, arg2)
+    if arg1 is not None:
+        return method(arg1)
+    return method()
+
+def nativePluginInt(name, fallback=0):
+    value = getattr(plugin, str(name), None) if plugin else None
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else int(fallback)
+
+def nativePluginBool(name):
+    return bool(getattr(plugin, str(name), False)) if plugin else False
+
+def nativeBranchReinvoke(token, action):
+    lazyCall("core.branchChannel", "reinvokeAction", token, action)
+
+def nativeUpdateRegister():
+    import quanta.updater as updaterLocal
+    updaterLocal.bindPlugin(plugin)
+    try:
+        javaCall("com.quanta.core.QuantaUpdater", "maybeShowTargetedUpdate", ())
+    except Exception as ex:
+        qlog.e(f"[updater] targeted reshow check failed: {ex}")
+
+def nativeUpdateFlowDownload(sheetMode):
+    from quanta.updater import downloadAndInstall
+    if not sheetMode:
+        downloadAndInstall(plugin)
+        return
+    from core.sheets import flowCall
+
+    downloadAndInstall(
+        plugin,
+        onProgress=lambda done, total: flowCall(
+            "downloadProgressUi", ("long", "long"), int(done), int(total)),
+        onFinished=lambda success: flowCall(
+            "downloadFinishedUi", ("boolean",), bool(success)))
+
+def nativeTargetedFinished(ok, filename):
+    lazyCall("quanta.updater", "targetedFinished", bool(ok), str(filename))
+
+def nativeCheckUpdates(activity=None):
+    qlog.d("[update] header tap")
+    if plugin is not None:
+        plugin.checkUpdates(activity)
+    else:
+        qlog.e("[update] no plugin instance")
+
+def nativeClosed():
+    return bool(const.closed)
+
+def nativeBranchLog(message, error=False, warn=False):
+    text = str(message)
+    (qlog.e if error else qlog.w if warn else qlog.i)(text)
+    try:
+        from android_utils import log
+        log(text)
+    except Exception:
+        pass
+
+def nativeMaybeAnnouncement():
+    lazyCall("core.sheets", "maybeShowAnnouncement")
+
+def nativeSyncStore():
+    settings.syncFromConfig()
+
+def nativeLocalesCheck():
+    from core.localesOta import check_async
+    check_async(12)
+
+def nativeBranchPreview(activity=None):
+    lazyCall("core.branchChannel", "previewBranchPrompt")
+
+def nativeTestDexSheet(activity=None):
+    lazyCall("core.sheets", "testDexSheet")
+
+def nativeServerData():
+    try:
+        data = json.loads(str(lazyCall("core.javaClient", "serverCall", "serverJson")))
+    except Exception:
+        data = {}
+    data.setdefault("dexRoute", "GitHub")
+    if not data.get("dexBranch"):
+        try:
+            from core.dexloader import branchLocal
+            branch = branchLocal()
+        except Exception:
+            branch = "stable"
+        data["dexBranch"] = "canary" if branch == "dev" else branch
+    return json.dumps(data)
+
+def nativeForceFetch(activity=None):
+    if not const.closed:
+        lazyCall("core.javaClient", "serverCall", "fetchAsync")
+
+def nativeClearBotStart(activity=None):
+    settings.set("bot_start_done", False)
+    qlog.d("[botstart] flag cleared")
+
+def nativeCommunityLog(message):
+    text = str(message)
+    (qlog.e if "failed" in text else qlog.d)(f"[community] {text}")
+
+def nativeLanguageChanged(code, name=None):
+    try:
+        from base_plugin import PluginsController
+        from hook_utils import get_private_field
+        from core.utils import clearCachedLanguage
+        from core.dexloader import refreshDexStrings
+        from org.telegram.messenger import NotificationCenter
+        prefs = get_private_field(PluginsController.getInstance(), "preferences")
+        if name is None:
+            prefs.edit().remove("plugin_setting_quanta_selected_language").apply()
+        else:
+            prefs.edit().putString("plugin_setting_quanta_selected_language", str(code)).apply()
+        clearCachedLanguage()
+        refreshDexStrings()
+        from core.localesOta import check_async
+        check_async()
+        PluginsController.getInstance().loadPluginSettings("quanta")
+        NotificationCenter.getGlobalInstance().postNotificationName(
+            NotificationCenter.pluginSettingsRegistered, "quanta")
+    except Exception as ex:
+        qlog.e(f"language change failed: {ex}")
+
+class QuantaPlugin(BasePlugin, PluginEngine):
 
     def __init__(self):
+        global plugin
         super().__init__()
-        self.resources = Cleanup()
+        plugin = self
         self.classCache = SyncLRU(256)
-        self.fieldCache = SyncLRU(512)
-        self.methodCache = SyncLRU(512)
-        self.unhookDeeplink = None
-        self.unhookSetCommand = None
-        self.unhookLayout = None
-        self.hookChatActivityCleanupRef = None
-        self.hookRecentChatsPopupLongclickRef = None
-        self.hookRecentChatsMenuInjectRef = None
-        self.hookRecentChatsFragmentActivityResumeRefs = None
-        self.gotoMessageMenuId = 2047
-        self.chatActionBarHookedActivities = set()
-        self.customSavedRedirectId = 0
-        self.hookChatActionBarClickRef = None
-        self.lastSoundPlay = 0
-        self.iosSoundId = 0
-        self.customPrivacyItemId = 100
-        self.hookCustomPrivacyRef = None
-        self.hookDeeplinkRef = None
-        self.removeFromFoldersState = {}
-        self.hookRemoveFromFoldersRef = None
-        self.selectAllAddedLayouts = set()
-        self.selectAllId = 1000
-        self.selectAllAddedModes = set()
-        self.hookInstallResults = {}
 
-    def hookLabel(self, target, name):
-        try:
-            if isinstance(target, str):
-                return f"{target}.{name}"
-            try:
-                return f"{target.getName()}.{name}"
-            except Exception:
-                return f"{target}.{name}"
-        except Exception:
-            return str(name)
+    def pre_request_hook(self, request_name, account, request):
+        return ClientApis.pre_request_hook(self, request_name, account, request)
 
-    def methodLabel(self, method):
-        try:
-            if isinstance(method, (tuple, list)) and len(method) == 2:
-                return self.hookLabel(method[0], method[1])
-            try:
-                return f"{method.getDeclaringClass().getName()}.{method.getName()}"
-            except Exception:
-                return str(method)
-        except Exception:
-            return "hook"
-
-    def crashWrap(self, label, methodName, fn):
-        if getattr(fn, "quantaCrashWrapped", False):
-            return fn
-        @functools.wraps(fn)
-        def wrapper(*args, **kwargs):
-            try:
-                return fn(*args, **kwargs)
-            except Exception as ex:
-                try:
-                    qlog.recordCrash(f"{label}.{methodName}", ex)
-                except Exception:
-                    pass
-                raise
-        wrapper.quantaCrashWrapped = True
-        return wrapper
-
-    def wrapHookHandler(self, label, handler):
-        for attr in ("before_hooked_method", "after_hooked_method", "replace_hooked_method"):
-            try:
-                orig = getattr(handler, attr, None)
-            except Exception:
-                continue
-            if orig is None:
-                continue
-            try:
-                setattr(handler, attr, self.crashWrap(label, attr, orig))
-            except Exception:
-                pass
-        return handler
-
-    def recordHookInstall(self, label, result):
-        try:
-            results = getattr(self, "hookInstallResults", None)
-            if results is None:
-                results = self.hookInstallResults = {}
-            ok = result is not None
-            try:
-                if hasattr(result, "__len__"):
-                    ok = len(result) > 0
-            except Exception as ex:
-                qlog.d(f"[main] hook result length check failed: {ex}")
-                pass
-            results[label] = ok
-            qlog.i(f"[hooks] applied: {label} {'OK' if ok else 'FAILED'}")
-        except Exception as ex:
-            qlog.d(f"[main] record hook install failed: {ex}")
-            pass
-
-    def wrapHookArgs(self, tag, label, args, kwargs, handlerIndex):
-        try:
-            handler = args[handlerIndex] if len(args) > handlerIndex else kwargs.get("handler")
-            if handler is not None:
-                handler = self.wrapHookHandler(label, handler)
-                if len(args) > handlerIndex:
-                    args = args[:handlerIndex] + (handler,) + args[handlerIndex + 1:]
-                else:
-                    kwargs["handler"] = handler
-            if kwargs.get("before") is not None:
-                kwargs["before"] = self.crashWrap(label, "before_hooked_method", kwargs["before"])
-            if kwargs.get("after") is not None:
-                kwargs["after"] = self.crashWrap(label, "after_hooked_method", kwargs["after"])
-        except Exception as ex:
-            qlog.e(f"[main] {tag} wrap failed: {ex}")
-        return args, kwargs
-
-    def runHook(self, label, runner, args, kwargs):
-        try:
-            result = runner(*args, **kwargs)
-        except Exception:
-            result = None
-        self.recordHookInstall(label, result)
-        return result
-
-    def hook_method(self, *args, **kwargs):
-        method = args[0] if args else kwargs.get("method")
-        label = self.methodLabel(method) if method is not None else "hook"
-        args, kwargs = self.wrapHookArgs("hook_method", label, args, kwargs, 1)
-        return self.runHook(label, super().hook_method, args, kwargs)
-
-    def hook_all_methods(self, *args, **kwargs):
-        clazz = args[0] if args else kwargs.get("clazz")
-        methodName = args[1] if len(args) > 1 else kwargs.get("method_name")
-        label = self.hookLabel(clazz, methodName) if clazz is not None else "hook"
-        args, kwargs = self.wrapHookArgs("hook_all_methods", label, args, kwargs, 2)
-        return self.runHook(label, super().hook_all_methods, args, kwargs)
-
-    def hook_all_constructors(self, *args, **kwargs):
-        clazz = args[0] if args else kwargs.get("clazz")
-        label = self.hookLabel(clazz, "<init>") if clazz is not None else "hook"
-        args, kwargs = self.wrapHookArgs("hook_all_constructors", label, args, kwargs, 1)
-        return self.runHook(label, super().hook_all_constructors, args, kwargs)
-
-    def getPinnedReactions(self, isChannel):
-        try:
-            key = "pinned_reactions_channels" if isChannel else "pinned_reactions_chats"
-            data = settings.get(key, "[]")
-            return json.loads(data) if data else []
-        except:
-            return []
-
-    def savePinnedReactions(self, isChannel, reactions):
-        try:
-            key = "pinned_reactions_channels" if isChannel else "pinned_reactions_chats"
-            settings.set(key, json.dumps(reactions))
-        except BaseException as ex:
-            qlog.e(f"[main] save pinned reactions failed: {ex}")
-            pass
+    def on_send_message_hook(self, account, params):
+        return ClientApis.on_send_message_hook(self, account, params)
 
     def on_plugin_load(self):
+        try:
+            killswitchLocal.check_or_raise()
+            self._load_plugin_impl()
+        finally:
+            loadDone.set()
+
+    def _load_plugin_impl(self):
+        loadStarted = time.time()
+        loadFailed = ""
         self.closed = False
-        const.closed = False
+        self.lifecycleGeneration = const.beginLifecycle()
         qlog.init(self)
-        qlog.setDebug(settings.get("show_logs", False))
+        try:
+            from core.javaClient import initClass
+            initClass("com.quanta.core.QuantaClient")
+            qlog.i("[memory] QuantaClient cached at load gen="
+                   + str(self.lifecycleGeneration))
+        except Exception as ex:
+            qlog.e(f"[memory] QuantaClient cache at load failed: {ex}")
+        qlog.setDebug(settings.getPrefBool("show_logs", False))
         qlog.i(f"Quanta! v{__version__} loading")
 
-        migrateLegacy(self)
-        qlog.i("settings migration done")
+        try:
+            from core.localesOta import start as localesStart
+            localesStart()
+        except Exception as ex:
+            qlog.e(f"[locales] start failed: {ex}")
+        try:
+            self.initEngineState()
+            self.setupEngine()
+            qlog.i("engine setup done")
+        except Exception as ex:
+            loadFailed = "engine_setup"
+            qlog.e(f"engine setup failed: {ex}")
 
         try:
             self.updateRestartItem()
         except Exception as ex:
-            qlog.e(f"[main] update restart item failed: {ex}")
-            pass
-
-        self.expandedStates = {}
+            qlog.e(f"[main] restart item failed: {ex}")
 
         try:
-            self.initEngineState()
-            self.setupEngine()
-            qlog.i("plugin engine setup done")
+            from quanta.crashReport import start
+            start()
         except Exception as ex:
-            qlog.e(f"plugin engine setup failed: {ex}")
+            qlog.e(f"[main] crash watch failed: {ex}")
 
         try:
-            from quanta.updater import autoCheck
-            autoCheck(self)
+            generation = self.lifecycleGeneration
+            def updateLater():
+                if getattr(self, "closed", False) or not const.lifecycleCurrent(generation):
+                    qlog.i("[memory] update timer stale skipped")
+                    return
+                try:
+                    from quanta.updater import autoCheck
+                    autoCheck(self)
+                except Exception as ex:
+                    qlog.e(f"[main] update check failed: {ex}")
+            global updateTimer
+            updateTimer = threading.Timer(6.0, updateLater)
+            updateTimer.daemon = True
+            updateTimer.start()
         except Exception as ex:
-            qlog.e(f"[main] auto update check failed: {ex}")
-            pass
+            qlog.e(f"[main] update check failed: {ex}")
 
+        elapsed = time.time() - loadStarted
+        bucket = ("lt1s" if elapsed < 1 else "1_3s" if elapsed < 3
+                  else "3_5s" if elapsed < 5 else "5_10s" if elapsed < 10
+                  else "gt10s")
+        try:
+            from core.dexloader import isReady, onDexReady
+            if isReady(const.dex):
+                queueStartupTelemetry(bucket, loadFailed)
+            else:
+                qlog.i(f"[telemetry] waiting for dex {const.dex} ready")
+                onDexReady("telemetry",
+                           bucket + "|" + str(loadFailed).replace("|", "/"))
+        except Exception as ex:
+            qlog.i(f"[telemetry] init waiting, dex not ready: {ex}")
         qlog.i(f"Quanta! v{__version__} loaded")
 
     def on_plugin_unload(self):
+        global plugin
+        loadDone.set()
         self.closed = True
-        const.closed = True
+        generation = const.endLifecycle()
         try:
-            from core.flags import stop as stopFlags
-            stopFlags()
+            self.configChangedCallback = None
+            from core.javaClient import teardownCall
+            teardownCall("com.quanta.core.QuantaServerConfig", "stop")
         except Exception:
             pass
         qlog.i("Quanta! unloading")
 
-        try:
-            self.teardownRestartItem()
-        except Exception as ex:
-            qlog.d(f"[main] teardown restart item failed: {ex}")
-            pass
+        def lazy(module, name):
+            return lambda: lazyCall(module, name)
 
-        try:
-            messageMenuMod.cleanupMenuHooks(self)
-        except Exception as ex:
-            qlog.d(f"[main] cleanup menu hooks failed: {ex}")
-            pass
+        def cancelUpdateTimer():
+            global updateTimer
+            if updateTimer is not None:
+                updateTimer.cancel()
+                updateTimer = None
+                qlog.i("[memory] update timer cancelled")
 
-        try:
-            self.teardownEngine()
-        except Exception as ex:
-            qlog.e(f"[main] teardown engine failed: {ex}")
-            pass
-
-        self.resources.cleanup(self)
-
-        try:
-            qlog.clear()
-        except Exception as ex:
-            qlog.e(f"[main] clear log failed: {ex}")
-            pass
+        steps = (
+            (cancelUpdateTimer,),
+            (self.teardownRestartItem, qlog.d, "[main] teardown restart failed"),
+            (self.teardownEngine, qlog.e, "[main] teardown failed"),
+            (cancelCloudRestart,),
+            (lazy("quanta.crashReport", "stop"),),
+            (lazy("quanta.updater", "clear"),),
+            (lazy("core.sheets", "clearSheetState"),),
+            (lazy("core.localesOta", "stop"),),
+            (lazy("core.branchChannel", "clear"),),
+            (lazy("core.tgdownload", "clear"),),
+            (lazy("quanta.permissions", "clearCaches"),),
+            (lambda: teardownCall("com.quanta.core.QuantaClient",
+                                  "teardownLifecycle"),),
+            (lazy("core.dexloader", "cancelAllDexReady"),),
+            (lazy("core.dexloader", "clearCaches"),),
+            (lazy("core.killswitch", "clearCaches"),),
+            (lazy("core.utils", "clearCaches"),),
+            (lazy("core.javaClient", "clearCaches"),),
+            (lambda: (settings.flush(), settings.clear()),),
+            (qlog.clear, qlog.e, "[main] log clear failed"),
+        )
+        for step in steps:
+            try:
+                step[0]()
+            except Exception as ex:
+                if len(step) > 1:
+                    step[1](f"{step[2]}: {ex}")
 
         qlog.i("Quanta! unloaded")
+        if plugin is self:
+            plugin = None
+        cleared = len(self.__dict__)
+        self.__dict__.clear()
+        self.__dict__["closed"] = True
+        self.__dict__["lifecycleGeneration"] = generation
+        qlog.i(f"[memory] plugin instance dict cleared entries={cleared} gen={generation}")
 
-    def trackHook(self, unhook):
-        if unhook:
-            self.resources.trackHook(unhook)
-        return unhook
-
-    def openCategoryPage(self, alias, view=None):
-        try:
-            pages = {
-                "general": ("general", "General", self.generalSettings),
-                "appearance": ("appearance", "Appearance", self.appearanceSettings),
-                "chats": ("chats", "Chats", self.chatsSettings),
-                "plugin_permissions": ("plugin_permissions", "Permissions", self.pluginPermissionsPicker),
-                "others": ("others", "Others", self.createOthersSettings),
-            }
-            entry = pages.get(alias)
-            if entry is None:
-                return
-            labelKey, labelFallback, builder = entry
-            if self.isExteraLess():
-                self.openExteraLessPage(alias, getString(labelKey, labelFallback))
-                return
-            from client_utils import get_last_fragment
-            from android_utils import run_on_ui_thread
-            from org.telegram.ui.Components import UItem
-            fragment = get_last_fragment()
-            if fragment is None:
-                return
-            if view is None:
-                try:
-                    view = fragment.getFragmentView()
-                except Exception:
-                    view = None
-            if view is None:
-                return
-            item = UItem.asCustom(view)
+    def create_settings(self):
+        if not dexReady():
+            qlog.i("[dex-empty] settings page shown reason=dex-not-ready")
             try:
-                from app.exteraless.plugins.models import CustomSetting
-            except Exception:
-                from com.exteragram.messenger.plugins.models import CustomSetting
-            CustomSetting(item, None, builder, None, alias)
-            item.text = getString(labelKey, labelFallback)
-            run_on_ui_thread(lambda: fragment.onClick(item, view, 0, 0.0, 0.0))
-        except Exception as ex:
-            qlog.e(f"open category {alias} failed: {ex}")
-
-    def isExteraLess(self):
-        try:
-            from org.telegram.messenger import ApplicationLoader
-            return ApplicationLoader.applicationContext.getPackageName() == "com.exteraless.app"
-        except Exception:
-            return False
-
-    def openExteraLessPage(self, alias, title):
-        try:
-            from client_utils import get_last_fragment
-            from java import jarray, jint, jclass
-            fragment = get_last_fragment()
-            index = (getattr(self, "exteraLessPageIndex", None) or {}).get(alias)
-            if fragment is None or index is None:
-                return
-            PluginSettingsActivity = jclass("app.exteraless.plugins.ui.PluginSettingsActivity")
-            page = PluginSettingsActivity.newSubPage("quanta", None, title, jarray(jint)([index]), None)
-            fragment.presentFragment(page)
-        except Exception as ex:
-            qlog.e(f"open exteraLess page {alias} failed: {ex}")
-
-    def pressableTile(self, card, cardBg, radius=16):
-        try:
-            from org.telegram.messenger import AndroidUtilities
-            from org.telegram.ui.ActionBar import Theme
-            from org.telegram.messenger.utils import ViewOutlineProviderImpl
-            from android.graphics.drawable import Drawable, LayerDrawable
-            from java import jarray
-            ripple = Theme.getRoundRectSelectorDrawable(AndroidUtilities.dp(radius), Theme.getColor(Theme.key_listSelector))
-            ripple.setForceSoftware(True)
-            card.setBackground(LayerDrawable(jarray(Drawable)([cardBg, ripple])))
-            card.setOutlineProvider(ViewOutlineProviderImpl.boundsWithRoundRect(AndroidUtilities.dp(radius)))
-            card.setClipToOutline(True)
-        except Exception as ex:
-            qlog.e(f"pressable tile failed: {ex}")
-
-    def rowRipple(self, radius=16, top=False, bottom=False):
-        try:
-            from org.telegram.messenger import AndroidUtilities
-            from org.telegram.ui.ActionBar import Theme
-            r = float(AndroidUtilities.dp(radius))
-            radii = [0.0] * 8
-            if top:
-                radii[0] = r
-                radii[1] = r
-                radii[2] = r
-                radii[3] = r
-            if bottom:
-                radii[4] = r
-                radii[5] = r
-                radii[6] = r
-                radii[7] = r
-            ripple = Theme.AdaptiveRipple.rect(Theme.getColor(Theme.key_windowBackgroundWhite), *radii)
-            ripple.setForceSoftware(True)
-            return ripple
-        except Exception as ex:
-            qlog.e(f"row ripple failed: {ex}")
-            return None
-
-    def makeCategoryCard(self, ctx, iconName, label, alias):
-        try:
-            from android.widget import LinearLayout, TextView, ImageView, FrameLayout
-            from android.view import Gravity
-            from android.util import TypedValue
-            from org.telegram.messenger import AndroidUtilities, R as R_tg
-            from org.telegram.ui.ActionBar import Theme
-            from org.telegram.ui.Components import LayoutHelper
-            from android.graphics.drawable import GradientDrawable
-            from android_utils import OnClickListener
-            card = LinearLayout(ctx)
-            card.setOrientation(LinearLayout.VERTICAL)
-            card.setPadding(AndroidUtilities.dp(16), AndroidUtilities.dp(16), AndroidUtilities.dp(16), AndroidUtilities.dp(16))
-            card.setMinimumHeight(AndroidUtilities.dp(108))
-            cardBg = GradientDrawable()
-            cardBg.setCornerRadius(AndroidUtilities.dp(16))
-            cardBg.setColor(Theme.getColor(Theme.key_windowBackgroundWhite))
-            card.setBackground(cardBg)
-            card.setClickable(True)
-            self.pressableTile(card, cardBg)
-            iconBox = FrameLayout(ctx)
-            iconBoxBg = GradientDrawable()
-            iconBoxBg.setCornerRadius(AndroidUtilities.dp(12))
-            iconBoxBg.setColor(Theme.getColor(Theme.key_windowBackgroundGray))
-            iconBox.setBackground(iconBoxBg)
-            iconView = ImageView(ctx)
-            try:
-                drawableId = getattr(R_tg.drawable, iconName, 0)
-                if drawableId:
-                    iconView.setImageResource(drawableId)
-                    iconView.setColorFilter(Theme.getColor(Theme.key_windowBackgroundWhiteGrayIcon))
-            except Exception:
-                pass
-            iconBox.addView(iconView, LayoutHelper.createFrame(24, 24, Gravity.CENTER, 0, 0, 0, 0))
-            card.addView(iconBox, LayoutHelper.createLinear(44, 44, Gravity.TOP | Gravity.LEFT, 0, 0, 0, 0))
-            labelView = TextView(ctx)
-            labelView.setText(label)
-            labelView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16)
-            labelView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
-            labelView.setMaxLines(1)
-            card.addView(labelView, LayoutHelper.createLinear(-2, -2, Gravity.TOP | Gravity.LEFT, 0, 12, 0, 0))
-            def onCardClick(v):
-                self.openCategoryPage(alias, v)
-            card.setOnClickListener(OnClickListener(onCardClick))
-            return card
-        except Exception as ex:
-            qlog.e(f"category card failed for {alias}: {ex}")
-            return None
-
-    def makeCategoriesGrid(self):
-        try:
-            from client_utils import get_last_fragment
-            from android.widget import LinearLayout, TextView, ImageView, FrameLayout
-            from android.view import Gravity, View
-            from android.util import TypedValue
-            from org.telegram.messenger import AndroidUtilities, R as R_tg
-            from org.telegram.ui.ActionBar import Theme
-            from org.telegram.ui.Components import LayoutHelper, UItem
-            from android.graphics.drawable import GradientDrawable
-            from android_utils import OnClickListener
-            fragment = get_last_fragment()
-            if not fragment:
-                return None
-            ctx = fragment.getParentActivity()
-            if not ctx:
-                return None
-            grid = LinearLayout(ctx)
-            grid.setOrientation(LinearLayout.VERTICAL)
-            grid.setPadding(AndroidUtilities.dp(16), AndroidUtilities.dp(4), AndroidUtilities.dp(16), 0)
-            grid.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray))
-            def gridRow(cardA, cardB):
-                row = LinearLayout(ctx)
-                row.setOrientation(LinearLayout.HORIZONTAL)
-                row.addView(cardA, LayoutHelper.createLinear(0, -2, 1.0, Gravity.TOP, 0, 0, 0, 0))
-                row.addView(cardB, LayoutHelper.createLinear(0, -2, 1.0, Gravity.TOP, 12, 0, 0, 0))
-                return row
-            general = self.makeCategoryCard(ctx, "msg_media_solar", getString("general", "General"), "general")
-            appearance = self.makeCategoryCard(ctx, "msg_theme", getString("appearance", "Appearance"), "appearance")
-            chats = self.makeCategoryCard(ctx, "msg_msgbubble3_solar", getString("chats", "Chats"), "chats")
-            perms = None
-            if self.serverEnabled("plugin_permissions"):
-                perms = self.makeCategoryCard(ctx, "msg_permissions", getString("plugin_permissions", "Permissions"), "plugin_permissions")
-            if not all([general, appearance, chats]):
-                return None
-            grid.addView(gridRow(general, appearance), LayoutHelper.createLinear(-1, -2, Gravity.TOP, 0, 0, 0, 0))
-            if perms:
-                grid.addView(gridRow(chats, perms), LayoutHelper.createLinear(-1, -2, Gravity.TOP, 0, 12, 0, 0))
-            else:
-                grid.addView(chats, LayoutHelper.createLinear(-1, -2, Gravity.TOP, 0, 12, 0, 0))
-            othersCard = LinearLayout(ctx)
-            othersCard.setOrientation(LinearLayout.HORIZONTAL)
-            othersCard.setGravity(Gravity.CENTER_VERTICAL)
-            othersCard.setPadding(AndroidUtilities.dp(16), 0, AndroidUtilities.dp(16), 0)
-            othersCard.setMinimumHeight(AndroidUtilities.dp(64))
-            othersBg = GradientDrawable()
-            othersBg.setCornerRadius(AndroidUtilities.dp(16))
-            othersBg.setColor(Theme.getColor(Theme.key_windowBackgroundWhite))
-            othersCard.setBackground(othersBg)
-            othersCard.setClickable(True)
-            self.pressableTile(othersCard, othersBg)
-            othersIconBox = FrameLayout(ctx)
-            othersIconBg = GradientDrawable()
-            othersIconBg.setCornerRadius(AndroidUtilities.dp(12))
-            othersIconBg.setColor(Theme.getColor(Theme.key_windowBackgroundGray))
-            othersIconBox.setBackground(othersIconBg)
-            othersIcon = ImageView(ctx)
-            try:
-                drawableId = getattr(R_tg.drawable, "msg_fave_solar", 0)
-                if drawableId:
-                    othersIcon.setImageResource(drawableId)
-                    othersIcon.setColorFilter(Theme.getColor(Theme.key_windowBackgroundWhiteGrayIcon))
-            except Exception:
-                pass
-            othersIconBox.addView(othersIcon, LayoutHelper.createFrame(24, 24, Gravity.CENTER, 0, 0, 0, 0))
-            othersCard.addView(othersIconBox, LayoutHelper.createLinear(44, 44, Gravity.CENTER_VERTICAL, 0, 0, 0, 0))
-            othersLabel = TextView(ctx)
-            othersLabel.setText(getString("others", "Others"))
-            othersLabel.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16)
-            othersLabel.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
-            othersCard.addView(othersLabel, LayoutHelper.createLinear(-2, -2, Gravity.CENTER_VERTICAL, 16, 0, 0, 0))
-            def onOthersClick(v):
-                self.openCategoryPage("others", v)
-            othersCard.setOnClickListener(OnClickListener(onOthersClick))
-            grid.addView(othersCard, LayoutHelper.createLinear(-1, -2, Gravity.TOP, 0, 12, 0, 0))
-            try:
-                from tweaks.settingsFilter import deriveFragmentKey
-                from core.flags import fetchedOnce
-                debugKey = deriveFragmentKey(self.debugPage)
-                if fetchedOnce() and (not debugKey or self.serverEnabled(debugKey)):
-                    debugCard = LinearLayout(ctx)
-                    debugCard.setOrientation(LinearLayout.HORIZONTAL)
-                    debugCard.setGravity(Gravity.CENTER_VERTICAL)
-                    debugCard.setPadding(AndroidUtilities.dp(16), 0, AndroidUtilities.dp(16), 0)
-                    debugCard.setMinimumHeight(AndroidUtilities.dp(64))
-                    debugBg = GradientDrawable()
-                    debugBg.setCornerRadius(AndroidUtilities.dp(16))
-                    debugBg.setColor(Theme.getColor(Theme.key_windowBackgroundWhite))
-                    debugCard.setBackground(debugBg)
-                    debugCard.setClickable(True)
-                    self.pressableTile(debugCard, debugBg)
-                    debugIconBox = FrameLayout(ctx)
-                    debugIconBg = GradientDrawable()
-                    debugIconBg.setCornerRadius(AndroidUtilities.dp(12))
-                    debugIconBg.setColor(Theme.getColor(Theme.key_windowBackgroundGray))
-                    debugIconBox.setBackground(debugIconBg)
-                    debugIcon = ImageView(ctx)
-                    try:
-                        drawableId = getattr(R_tg.drawable, "msg_info_solar", 0)
-                        if drawableId:
-                            debugIcon.setImageResource(drawableId)
-                            debugIcon.setColorFilter(Theme.getColor(Theme.key_windowBackgroundWhiteGrayIcon))
-                    except Exception:
-                        pass
-                    debugIconBox.addView(debugIcon, LayoutHelper.createFrame(24, 24, Gravity.CENTER, 0, 0, 0, 0))
-                    debugCard.addView(debugIconBox, LayoutHelper.createLinear(44, 44, Gravity.CENTER_VERTICAL, 0, 0, 0, 0))
-                    debugLabel = TextView(ctx)
-                    debugLabel.setText(getString("debug", "Debug"))
-                    debugLabel.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16)
-                    debugLabel.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
-                    debugCard.addView(debugLabel, LayoutHelper.createLinear(-2, -2, Gravity.CENTER_VERTICAL, 16, 0, 0, 0))
-                    def onDebugClick(v):
-                        self.openDebugPage()
-                    debugCard.setOnClickListener(OnClickListener(onDebugClick))
-                    grid.addView(debugCard, LayoutHelper.createLinear(-1, -2, Gravity.TOP, 0, 12, 0, 0))
+                javaCall("com.quanta.core.QuantaTelegram$DexEmpty", "preload", ())
             except Exception as ex:
-                qlog.e(f"debug tile failed: {ex}")
-            item = UItem.asCustom(grid)
-            try:
-                item.setTransparent(True)
-            except Exception:
-                pass
-            return Custom(item=item)
-        except Exception as ex:
-            qlog.e(f"categories grid failed: {ex}")
-            return None
+                qlog.e(f"[dex-empty] sticker preload failed: {ex}")
+            from ui.settings import Custom, SimpleSettingFactory
 
-    def makeCommunityCardRow(self, ctx, fragment):
-        try:
-            from android.widget import LinearLayout, TextView, ImageView, FrameLayout
-            from android.view import Gravity
-            from android.util import TypedValue
-            from android.text import TextUtils
-            from java import jclass
-            from org.telegram.messenger import AndroidUtilities, R as R_tg
-            from org.telegram.ui.ActionBar import Theme
-            from org.telegram.ui.Components import LayoutHelper
-            from android_utils import OnClickListener
-            from elyx import Runnable
-            MessagesController = jclass("org.telegram.messenger.MessagesController")
-            UserConfig = jclass("org.telegram.messenger.UserConfig")
-            mc = MessagesController.getInstance(UserConfig.selectedAccount)
-            Chat = jclass("org.telegram.tgnet.TLRPC$Chat")
-            Long = jclass("java.lang.Long")
-            community = None
-            chat = None
-            linkedId = 0
-            try:
-                found = mc.getUserOrChat(const.groupUsername)
-                if found is not None and isinstance(found, Chat):
-                    linkedId = found.linked_community_id
-                    if linkedId != 0:
-                        community = mc.getChat(Long(linkedId))
-                    chat = community if community is not None else found
-            except Exception as ex:
-                qlog.e(f"[community] resolve failed: {ex}")
-                community = None
-                chat = None
-            qlog.d(f"[community] account={UserConfig.selectedAccount} linkedId={linkedId} community={community.id if community is not None else None} title={chat.title if chat is not None else None}")
-            title = chat.title if chat is not None and chat.title else "Quanta!"
-            subtitle = f"@{const.channelUsername} · @{const.groupUsername}"
-            if community is not None:
+            def createEmptyView(context, list_view, current_account,
+                                class_guid, resources_provider):
                 try:
-                    chatFull = mc.getChatFull(community.id)
-                    peers = chatFull.linked_peers if chatFull is not None else None
-                    count = peers.size() if peers is not None else 0
-                    qlog.d(f"[community] chatFull={chatFull is not None} peers={count}")
-                    if count > 0:
-                        try:
-                            LocaleController = jclass("org.telegram.messenger.LocaleController")
-                            pluralText = LocaleController.formatPluralString("CommunityWithChats", count)
-                            if pluralText and "CommunityWithChats" not in pluralText and not pluralText.startswith("LOC_ERR"):
-                                subtitle = pluralText
-                            else:
-                                raise ValueError("plural unresolved")
-                        except Exception:
-                            subtitle = "Community with 1 chat" if count == 1 else f"Community with {count} chats"
-                    else:
-                        qlog.d(f"[community] no peers cached, loading source {found.id} and community {community.id}")
-                        try:
-                            mc.loadFullChat(found.id, 0, False)
-                        except Exception:
-                            pass
-                        try:
-                            mc.loadFullChat(community.id, 0, False)
-                        except Exception:
-                            pass
-                        if not getattr(self, "communityFullRequested", False):
-                            self.communityFullRequested = True
-                            try:
-                                from android.os import Handler, Looper
-                                def doCommunityReload():
-                                    try:
-                                        from com.exteragram.messenger.plugins import PluginsController
-                                        from org.telegram.messenger import NotificationCenter
-                                        PluginsController.getInstance().loadPluginSettings("quanta")
-                                        NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.pluginSettingsRegistered, "quanta")
-                                    except Exception as ex:
-                                        qlog.e(f"community reload failed: {ex}")
-                                Handler(Looper.getMainLooper()).postDelayed(Runnable(doCommunityReload), 1500)
-                            except Exception as ex:
-                                qlog.e(f"community reload schedule failed: {ex}")
-                except Exception:
-                    pass
-            BackupImageView = jclass("org.telegram.ui.Components.BackupImageView")
-            AvatarDrawable = jclass("org.telegram.ui.Components.AvatarDrawable")
-            avatarView = BackupImageView(ctx)
-            try:
-                ExteraConfigKt = jclass("com.exteragram.messenger.ExteraConfigKt")
-                AvatarCornerType = jclass("com.exteragram.messenger.AvatarCornerType")
-                radius = ExteraConfigKt.getAvatarCorners(30.0, False, AvatarCornerType.COMMUNITY, False)
-            except Exception:
-                radius = AndroidUtilities.dp(8)
-            avatarView.setRoundRadius(radius)
-            if chat is not None:
-                avatarView.setForUserOrChat(chat, AvatarDrawable(chat))
-            else:
-                drawable = AvatarDrawable()
-                try:
-                    drawable.setInfo(0, title, None)
-                except Exception:
-                    pass
-                avatarView.setImageDrawable(drawable)
-            row = LinearLayout(ctx)
-            row.setOrientation(LinearLayout.HORIZONTAL)
-            row.setGravity(Gravity.CENTER_VERTICAL)
-            row.setMinimumHeight(AndroidUtilities.dp(60))
-            row.setClickable(True)
-            communityRipple = self.rowRipple(top=True)
-            if communityRipple is not None:
-                row.setBackground(communityRipple)
-            avatarBox = FrameLayout(ctx)
-            try:
-                art = None
-                artId = getattr(R_tg.drawable, "community_cards", 0)
-                if artId:
-                    from android.graphics import PorterDuff, PorterDuffColorFilter
-                    art = ctx.getResources().getDrawable(artId).mutate()
-                    art.setColorFilter(PorterDuffColorFilter(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText), PorterDuff.Mode.MULTIPLY))
-                if art is None:
-                    art = getattr(Theme, "dialogs_communityCardsDrawable", None)
-                if art is not None:
-                    artView = ImageView(ctx)
-                    artView.setImageDrawable(art)
-                    artView.setScaleType(ImageView.ScaleType.FIT_XY)
-                    avatarBox.addView(artView, LayoutHelper.createFrame(15, 27, Gravity.TOP | Gravity.LEFT, 0, 2, 0, 0))
-            except Exception:
-                pass
-            avatarBox.addView(avatarView, LayoutHelper.createFrame(30, 30, Gravity.TOP | Gravity.LEFT, 11, 0, 0, 0))
-            row.addView(avatarBox, LayoutHelper.createLinear(41, 30, Gravity.CENTER_VERTICAL, 7, 0, 0, 0))
-            textBlock = LinearLayout(ctx)
-            textBlock.setOrientation(LinearLayout.VERTICAL)
-            textBlock.setGravity(Gravity.CENTER_VERTICAL)
-            titleView = TextView(ctx)
-            titleView.setText(title)
-            titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16)
-            titleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
-            titleView.setMaxLines(1)
-            titleView.setEllipsize(TextUtils.TruncateAt.END)
-            textBlock.addView(titleView, LayoutHelper.createLinear(-1, -2, Gravity.TOP, 0, 0, 0, 0))
-            subtitleView = TextView(ctx)
-            subtitleView.setText(subtitle)
-            subtitleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13)
-            subtitleView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText2))
-            subtitleView.setMaxLines(1)
-            subtitleView.setEllipsize(TextUtils.TruncateAt.END)
-            textBlock.addView(subtitleView, LayoutHelper.createLinear(-1, -2, Gravity.TOP, 0, 2, 0, 0))
-            row.addView(textBlock, LayoutHelper.createLinear(0, -2, 1.0, Gravity.CENTER_VERTICAL, 23, 0, 8, 0))
-            arrowView = ImageView(ctx)
-            try:
-                arrowId = getattr(R_tg.drawable, "msg_inputarrow", 0)
-                if arrowId:
-                    arrowView.setImageResource(arrowId)
-                    arrowView.setColorFilter(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText2))
-            except Exception:
-                pass
-            row.addView(arrowView, LayoutHelper.createLinear(24, 24, Gravity.CENTER_VERTICAL, 0, 0, 16, 0))
-            def onCommunityClick(v):
-                try:
-                    from client_utils import get_last_fragment
-                    tapFragment = get_last_fragment() or fragment
-                    qlog.d(f"[community] tap community={community.id if community is not None else None} fragment={tapFragment.getClass().getSimpleName() if tapFragment is not None else None}")
-                    if community is not None:
-                        try:
-                            CommunitySheet = jclass("org.telegram.ui.community.CommunitySheet")
-                            sheet = CommunitySheet(tapFragment, community.id)
-                            try:
-                                tapFragment.showDialog(sheet)
-                            except Exception:
-                                sheet.show()
-                            qlog.d("[community] sheet opened")
-                            return
-                        except Exception as ex:
-                            qlog.e(f"[community] sheet open failed: {ex}")
-                    qlog.d("[community] menu fallback")
-                    ItemOptions = jclass("org.telegram.ui.Components.ItemOptions")
-                    options = ItemOptions.makeOptions(tapFragment, v)
-                    channelIcon = getattr(R_tg.drawable, "msg_channel_solar", 0)
-                    groupsIcon = getattr(R_tg.drawable, "msg_groups_solar", 0)
-                    options.add(channelIcon, getString("channel", "Channel"), Runnable(lambda: self.openByUsername(const.channelUsername)))
-                    options.add(groupsIcon, getString("chats", "Chats"), Runnable(lambda: self.openByUsername(const.groupUsername)))
-                    options.setDismissOnMoveOutside(True)
-                    options.show()
+                    return javaCall(
+                        "com.quanta.core.QuantaTelegram$DexEmpty", "createView",
+                        ("android.content.Context",), context)
                 except Exception as ex:
-                    qlog.e(f"community card tap failed: {ex}")
-            row.setOnClickListener(OnClickListener(onCommunityClick))
-            return row
-        except Exception as ex:
-            qlog.e(f"community card failed: {ex}")
-            return None
+                    qlog.e(f"[dex-empty] view failed: {ex}")
+                    from android.widget import TextView
+                    fallback = TextView(context)
+                    fallback.setText(
+                        "Quanta couldn't load its dex, so settings are "
+                        "unavailable. Check your connection and restart "
+                        "the app.")
+                    return fallback
 
-    def githubIconBitmap(self):
-        try:
-            from elyx import assets
-            from java import jclass
-            from android.graphics import Bitmap, Canvas, Paint
-            from org.telegram.messenger import AndroidUtilities
-            data = assets["github-mark.svg"].content_bytes()
-            if not data:
-                return None
-            raw = data if isinstance(data, bytes) else str(data).encode("utf-8")
-            size = int(AndroidUtilities.dp(28))
-            stream = jclass("java.io.ByteArrayInputStream")(raw)
-            svg = jclass("com.caverock.androidsvg.SVG").getFromInputStream(stream)
-            svg.setDocumentWidth(float(size))
-            svg.setDocumentHeight(float(size))
-            bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-            canvas = Canvas(bitmap)
-            paint = Paint()
-            paint.setARGB(255, 0, 0, 0)
-            canvas.drawPaint(paint)
-            svg.renderToCanvas(canvas)
-            return bitmap
-        except Exception as ex:
-            qlog.e(f"github icon failed: {ex}")
-            return None
+            factory = SimpleSettingFactory(
+                createEmptyView,
+                lambda view, item, divider, adapter, list_view: None,
+                is_clickable=False,
+                is_shadow=True,
+            )
+            return [Custom(factory=factory.instance.java)]
 
-    def makeLinksCard(self):
-        try:
-            from client_utils import get_last_fragment
-            from android.widget import LinearLayout, TextView, ImageView
-            from android.view import Gravity, View
-            from android.util import TypedValue
-            from org.telegram.messenger import AndroidUtilities, R as R_tg
-            from org.telegram.ui.ActionBar import Theme
-            from org.telegram.ui.Components import LayoutHelper, UItem
-            from android.graphics.drawable import GradientDrawable
-            from android_utils import OnClickListener
-            from android.view import ViewGroup
-            WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
-            fragment = get_last_fragment()
-            if not fragment:
-                return None
-            ctx = fragment.getParentActivity()
-            if not ctx:
-                return None
-            wrap = LinearLayout(ctx)
-            wrap.setOrientation(LinearLayout.VERTICAL)
-            wrap.setPadding(AndroidUtilities.dp(16), AndroidUtilities.dp(4), AndroidUtilities.dp(16), 0)
-            wrap.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray))
-            card = LinearLayout(ctx)
-            card.setOrientation(LinearLayout.VERTICAL)
-            cardBg = GradientDrawable()
-            cardBg.setCornerRadius(AndroidUtilities.dp(16))
-            cardBg.setColor(Theme.getColor(Theme.key_windowBackgroundWhite))
-            card.setBackground(cardBg)
-            communityRow = self.makeCommunityCardRow(ctx, fragment)
-            if communityRow is not None:
-                card.addView(communityRow, LayoutHelper.createLinear(-1, -2, Gravity.TOP, 0, 0, 0, 0))
-            links = [
-                (getString("translate", "Translate"), "msg_translate_solar", "Crowdin", lambda v: self.openUrl(const.crowdinUrl)),
-                (getString("source_code", "Source code"), "msg_link_1_solar", "GitHub", lambda v: self.openUrl(const.githubUrl)),
-            ]
-            for idx, (label, iconName, value, onClick) in enumerate(links):
-                row = LinearLayout(ctx)
-                row.setOrientation(LinearLayout.HORIZONTAL)
-                row.setGravity(Gravity.CENTER_VERTICAL)
-                row.setMinimumHeight(AndroidUtilities.dp(52))
-                row.setPadding(AndroidUtilities.dp(16), 0, AndroidUtilities.dp(16), 0)
-                row.setClickable(True)
-                linkRipple = self.rowRipple(top=(idx == 0 and communityRow is None), bottom=(idx == len(links) - 1))
-                if linkRipple is not None:
-                    row.setBackground(linkRipple)
-                iconView = None
-                if idx == 1:
-                    bitmap = self.githubIconBitmap()
-                    if bitmap is not None:
-                        from org.telegram.ui.Components import BackupImageView
-                        iconView = BackupImageView(ctx)
-                        iconView.setRoundRadius(AndroidUtilities.dp(8))
-                        iconView.setImageBitmap(bitmap)
-                        row.addView(iconView, LayoutHelper.createLinear(28, 28, Gravity.CENTER_VERTICAL, 0, 0, 16, 0))
-                if iconView is None:
-                    iconView = ImageView(ctx)
-                    try:
-                        drawableId = getattr(R_tg.drawable, iconName, 0)
-                        if drawableId:
-                            iconView.setImageResource(drawableId)
-                            iconView.setColorFilter(Theme.getColor(Theme.key_windowBackgroundWhiteGrayIcon))
-                    except Exception:
-                        pass
-                    row.addView(iconView, LayoutHelper.createLinear(24, 24, Gravity.CENTER_VERTICAL, 0, 0, 16, 0))
-                labelView = TextView(ctx)
-                labelView.setText(label)
-                labelView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16)
-                labelView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
-                labelView.setMaxLines(1)
-                row.addView(labelView, LayoutHelper.createLinear(0, WRAP, 1.0, Gravity.CENTER_VERTICAL))
-                valueView = TextView(ctx)
-                valueView.setText(value)
-                valueView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15)
-                valueView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
-                valueView.setMaxLines(1)
-                valueView.setGravity(Gravity.END | Gravity.CENTER_VERTICAL)
-                row.addView(valueView, LayoutHelper.createLinear(WRAP, WRAP, Gravity.CENTER_VERTICAL, 0, 0, 0, 0))
-                row.setOnClickListener(OnClickListener(onClick))
-                card.addView(row, LayoutHelper.createLinear(-1, -2, Gravity.TOP, 0, 0, 0, 0))
-            wrap.addView(card, LayoutHelper.createLinear(-1, -2, Gravity.TOP, 0, 0, 0, 0))
-            item = UItem.asCustom(wrap)
-            try:
-                item.setTransparent(True)
-            except Exception:
-                pass
-            return Custom(item=item)
-        except Exception as ex:
-            qlog.e(f"links card failed: {ex}")
-            return None
+        def openNative(view=None):
+            from tweaks.nativeSettings import openNativeSettings
+            if not openNativeSettings():
+                try:
+                    from ui.bulletin import BulletinHelper
+                    BulletinHelper.show_error("Preferences failed to open")
+                except Exception:
+                    pass
 
-    def create_settings(self) -> List[Any]:
-        qlog.d("creating settings")
-        gridRow = self.makeCategoriesGrid()
-        linksRow = self.makeLinksCard()
-        items = [
-            gridRow,
-            Header(text=getString("links", "Links")),
-            linksRow,
-        ]
-        items = [r for r in items if r is not None]
-        carriers = [
-            ("general", self.generalSettings),
-            ("appearance", self.appearanceSettings),
-            ("chats", self.chatsSettings),
-            ("plugin_permissions", self.pluginPermissionsPicker),
-            ("others", self.createOthersSettings),
-            ("debug", self.debugPage),
-            ("perm_settings", self.pluginPermissionsSettingsPage),
-            ("cloud_backup", self.cloudBackupPage),
-        ]
-        self.exteraLessPageIndex = {}
-        for alias, builder in carriers:
-            self.exteraLessPageIndex[alias] = len(items)
-            items.append(Text(text=" ", create_sub_fragment=builder, link_alias=alias))
-        qlog.d(f"settings created: {len(items)} items")
-        try:
-            import onboarding
-            onboarding.maybeShowWelcome()
-        except Exception as ex:
-            qlog.e(f"welcome sheet trigger failed: {ex}")
-        return items
-
-    def openByUsername(self, username):
-        try:
-            from client_utils import get_last_fragment
-            from java import jclass
-            fragment = get_last_fragment()
-            if fragment:
-                MessagesController = jclass("org.telegram.messenger.MessagesController")
-                UserConfig = jclass("org.telegram.messenger.UserConfig")
-                MessagesController.getInstance(UserConfig.selectedAccount).openByUserName(username, fragment, 1)
-        except Exception as ex:
-            qlog.e(f"open by username failed: {ex}")
-
-    def createOthersSettings(self):
-        return SettingsPages.othersSettings(self)
-
-    def openUrl(self, url):
-        try:
-            from org.telegram.messenger.browser import Browser
-            from org.telegram.messenger import ApplicationLoader
-            Browser.openUrl(ApplicationLoader.applicationContext, url)
-        except Exception as ex:
-            qlog.e(f"failed to open URL {url}: {ex}")
+        return [Text(text="Quanta! Preferences", icon="msg_plugins", on_click=openNative)]

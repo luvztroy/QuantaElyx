@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/quanta_icon.svg" width="96" alt="Quanta!">
+  <img src="assets/quantaIcon.svg" width="96" alt="Quanta!">
 </p>
 
 <h1 align="center">Quanta!</h1>
@@ -19,7 +19,7 @@
 2. Open it with exteraGram and install it.
 3. Enable Quanta! and restart the app.
 
-Needs exteraGram 13.1.1 or newer.
+Needs exteraGram 13.5.0 or newer.
 
 ## Links
 

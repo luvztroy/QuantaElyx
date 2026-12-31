@@ -3,3 +3,9 @@ __pycache__/
 Quanta.elyx
 builds/
 .arena/
+.env
+.env.*
+.agents/
+.claude/
+*.dex
+tools/

@@ -1,130 +1,149 @@
-from core.qlog import d, e
-
 import json
-import os
-import threading
 
-_lock = threading.RLock()
-_cache = {}
-_loaded = False
-_storePath = None
-_migrated = False
-lastChangedKey = None
+from core.qlog import e
+
+fallback = {}
+sentinel = object()
 
 
-def _filesDir():
-    try:
-        from org.telegram.messenger import ApplicationLoader
-        base = ApplicationLoader.getFilesDirFixed()
-        return str(base.getAbsolutePath())
-    except Exception as ex:
-        e(f"[store] files dir failed: {ex}")
-        return None
+def javaCall(name, sig=(), *args):
+    from core.javaClient import javaCall as call
+    return call("com.quanta.core.QuantaConfig", name, sig, *args)
 
 
-def _storeFilePath():
-    global _storePath
-    if _storePath is not None:
-        return _storePath
-    base = _filesDir()
-    if base is None:
-        return None
-    folder = os.path.join(base, "quanta")
-    try:
-        os.makedirs(folder, exist_ok=True)
-    except Exception:
-        pass
-    _storePath = os.path.join(folder, "store.json")
-    return _storePath
-
-
-def _saveToFile():
-    path = _storeFilePath()
-    if path is None:
+def replayFallback():
+    if not fallback:
         return
-    try:
-        with _lock:
-            data = dict(_cache)
-            tmp = path + "." + str(threading.get_ident()) + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False)
-            os.replace(tmp, path)
-    except Exception as ex:
-        e(f"[store] save failed: {ex}")
-
-
-def _saveAsync():
-    try:
-        t = threading.Thread(target=_saveToFile, daemon=True)
-        t.start()
-    except Exception:
-        _saveToFile()
-
-
-def _migrateFromElyx():
-    global _migrated
-    if _migrated:
-        return
-    _migrated = True
-    try:
-        from elyx import settings as elyxSettings
-        data = elyxSettings.get_settings()
-        if isinstance(data, dict) and data:
-            with _lock:
-                for k, v in data.items():
-                    if k not in _cache:
-                        _cache[k] = v
-            d(f"[store] migrated {len(data)} keys from elyx settings")
-            _saveAsync()
-    except Exception as ex:
-        e(f"[store] migration failed: {ex}")
-
-
-def _load():
-    global _loaded
-    if _loaded:
-        return
-    _loaded = True
-    path = _storeFilePath()
-    if path is not None and os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                with _lock:
-                    _cache.update(data)
-                return
-        except Exception as ex:
-            e(f"[store] load failed: {ex}")
-    _migrateFromElyx()
+    items = list(fallback.items())
+    fallback.clear()
+    for key, value in items:
+        set(key, value)
 
 
 def get(key, default=None):
-    _load()
-    with _lock:
-        return _cache.get(key, default)
+    try:
+        replayFallback()
+        raw = javaCall("getJson", ("java.lang.String",), str(key))
+        return default if raw is None else json.loads(str(raw))
+    except Exception as ex:
+        e(f"[store] get failed {key}: {ex}")
+        return fallback.get(key, default)
 
 
-def set(key, value, reload_settings=False):
-    global lastChangedKey
-    lastChangedKey = key
-    _load()
-    with _lock:
-        _cache[key] = value
-    _saveAsync()
+def set(key, value):
+    key = str(key)
+    try:
+        replayFallback()
+        if key == "plugin_permissions_enabled":
+            ok = javaCall("setCommitted",
+                          ("java.lang.String", "java.lang.String"),
+                          key, json.dumps(value))
+            if not ok:
+                e(f"[PluginEngine] permission master write failed enabled={value}")
+            return
+        if value is None:
+            javaCall("remove", ("java.lang.String",), key)
+        elif isinstance(value, bool):
+            javaCall("setBoolean", ("java.lang.String", "boolean"), key, value)
+        elif isinstance(value, int):
+            javaCall("setLong", ("java.lang.String", "long"), key, value)
+        elif isinstance(value, str):
+            javaCall("setString", ("java.lang.String", "java.lang.String"),
+                     key, value)
+        else:
+            javaCall("setJson", ("java.lang.String", "java.lang.String"),
+                     key, json.dumps(value, ensure_ascii=False))
+    except Exception as ex:
+        e(f"[store] set failed {key}: {ex}")
+        fallback[key] = value
+        persistPref(key, value)
+
+
+def setCached(key, value):
+    pass
+
+
+def persistPref(key, value):
+    if value is not None and not isinstance(value, (bool, str)):
+        return False
+    try:
+        from org.telegram.messenger import ApplicationLoader
+        editor = ApplicationLoader.applicationContext.getSharedPreferences(
+            "quanta_config", 0).edit()
+        if value is None:
+            editor.remove(key)
+        elif isinstance(value, bool):
+            editor.putBoolean(key, value)
+        else:
+            editor.putString(key, value)
+        return bool(editor.commit())
+    except Exception as ex:
+        e(f"[store] pref write failed {key}: {ex}")
+        return False
+
+
+def getPrefBool(key, default=False):
+    try:
+        replayFallback()
+        return bool(javaCall("getPrefBoolean",
+                             ("java.lang.String", "boolean"),
+                             str(key), bool(default)))
+    except Exception as ex:
+        e(f"[store] pref read failed {key}: {ex}")
+        if key in fallback:
+            return bool(fallback[key])
+        try:
+            from org.telegram.messenger import ApplicationLoader
+            prefs = ApplicationLoader.applicationContext.getSharedPreferences(
+                "quanta_config", 0)
+            return bool(prefs.getBoolean(key, default))
+        except Exception:
+            return bool(get(key, default))
+
+
+def snapshot():
+    try:
+        replayFallback()
+        return json.loads(str(javaCall("snapshot").toString()))
+    except Exception as ex:
+        e(f"[store] snapshot failed: {ex}")
+        return dict(fallback)
 
 
 def get_settings():
-    _load()
-    with _lock:
-        return dict(_cache)
+    return snapshot()
 
 
-def clear_settings():
-    with _lock:
-        _cache.clear()
-    _saveAsync()
+def cachedSettings():
+    return snapshot()
 
 
-def __call__(key, default=None):
-    return get(key, default)
+def syncFromConfig():
+    try:
+        replayFallback()
+        javaCall("ready")
+    except Exception as ex:
+        e(f"[store] sync failed: {ex}")
+
+
+def configReady():
+    try:
+        return bool(javaCall("ready"))
+    except Exception:
+        return False
+
+
+def takeLastChangedKey():
+    try:
+        return str(javaCall("takeLastChangedKey") or "") or None
+    except Exception:
+        return None
+
+
+def flush():
+    return True
+
+
+def clear():
+    fallback.clear()
+    takeLastChangedKey()

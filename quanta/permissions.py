@@ -1,181 +1,182 @@
-import hashlib
-import json
 import os
-import stat as statmod
+import sys
 import threading
 import time
-import store as settings
+
+from core import const
 
 from core.dexloader import loadClass
 from core.qlog import e, i
 
 UI = "ui"
-MESSAGES_READ = "messages.read"
-MESSAGES_SEND = "messages.send"
 NETWORK = "network"
 FILES = "files"
-INTENTS = "intents"
 HOOKS = "hooks"
 NATIVE = "native"
 
-ALL = [UI, MESSAGES_READ, MESSAGES_SEND, NETWORK, FILES, INTENTS, HOOKS, NATIVE]
-REQUESTABLE = ALL[1:]
-DANGEROUS = (HOOKS, NATIVE)
-
-ISOLATED = 0
-GATED = 1
-TRUSTED = 2
 
 methods = None
-loadFailed = False
+methodsDex = None
+backendFailedAt = {}
+sinkGuard = None
+sinksInstalled = False
+origSinks = {}
+guardedSinks = {}
+sinkOwnerCache = None
 
 MASTER_KEY = "plugin_permissions_enabled"
-DISABLE_BY_DEFAULT_KEY = "perm_disable_access_by_default"
-BLOCK_NATIVE_BY_DEFAULT_KEY = "perm_block_native_by_default"
 INSTALL_WARN_KEY = "perm_install_warn"
 masterSwitchOn = False
+loggedUses = set()
+logMethods = None
+logMethodsDex = None
 
-_quantaPluginFile = None
+quantaPluginFile = None
+quantaPluginPrefix = None
+threadPids = {}
+threadPidFromFrame = None
+
+
+def markThread(thread, pid):
+    if thread is not None and pid and pid != "quanta":
+        key = thread.ident or id(thread)
+        if threadPids.get(key) != str(pid):
+            threadPids[key] = str(pid)
+            i(f"[permv2] thread marked pid={pid} thread={thread.name}")
+
+
+def threadPid():
+    thread = threading.current_thread()
+    return threadPids.get(thread.ident) or threadPids.get(id(thread))
+
+
+def targetPid(thread):
+    try:
+        target = getattr(thread, "_target", None)
+        owner = getattr(target, "__self__", None)
+        pid = getattr(owner, "id", None)
+        if isinstance(pid, str) and pid:
+            return pid
+        gid = getattr(target, "__globals__", {}).get("__id__")
+        return gid if isinstance(gid, str) and gid else None
+    except Exception:
+        return None
+
+
+def scanThreads(pidFromFrame):
+    global threadPidFromFrame
+    if pidFromFrame is not None:
+        threadPidFromFrame = pidFromFrame
+    if threadPidFromFrame is None:
+        return
+    try:
+        frames = sys._current_frames()
+        for thread in threading.enumerate():
+            if thread is threading.main_thread() \
+                    or thread is threading.current_thread():
+                continue
+            if threadPidFromFrame is not None and thread.ident in threadPids:
+                continue
+            frame = frames.get(thread.ident)
+            pid = threadPidFromFrame(frame) if frame is not None else None
+            markThread(thread, pid or targetPid(thread))
+    except Exception as ex:
+        e(f"[permv2] existing thread mark failed: {ex}")
+
+
+def installThreadSink(pidFromFrame):
+    scanThreads(pidFromFrame)
+    origStart = sinkOriginal(threading.Thread.start, "Thread.start") \
+        or threading.Thread.start
+
+    def guardedStart(thread, _orig=origStart):
+        try:
+            pid = pidFromFrame(callerFrameForStart()) or threadPid()
+            if pid and pid != "quanta":
+                target = getattr(thread, "_target", None)
+                if target is not None:
+                    def markedTarget(*a, _t=target, _pid=pid, **kw):
+                        markThread(threading.current_thread(), _pid)
+                        return _t(*a, **kw)
+                    thread._target = markedTarget
+                else:
+                    origRun = thread.run
+
+                    def markedRun(_r=origRun, _pid=pid):
+                        markThread(threading.current_thread(), _pid)
+                        return _r()
+                    thread.run = markedRun
+        except Exception as ex:
+            e(f"[permv2] thread start mark failed: {ex}")
+        return _orig(thread)
+
+    markSink("Thread.start", guardedStart, origStart)
+    threading.Thread.start = guardedStart
+
+
+def callerFrameForStart():
+    try:
+        return sys._getframe(2)
+    except ValueError:
+        return None
 
 
 def setMasterEnabled(value):
-    if not _mutationCallerOk():
+    if not mutationCallerOk():
         return
     global masterSwitchOn
     masterSwitchOn = bool(value)
 
 
 def masterOn():
-    if not masterSwitchOn:
-        return False
-    try:
-        from core.flags import enabled
-        return enabled("plugin_permissions")
-    except Exception:
-        return True
+    return masterSwitchOn
+
+
+def loadBackend(fqcn, names, readyOnly=False):
+    from org.telegram.messenger import ApplicationLoader
+    ctx = ApplicationLoader.applicationContext
+    if not ctx:
+        return None, None
+    if readyOnly:
+        from core.dexloader import isReady
+        if not isReady(const.dex):
+            return None, None
+    from core.javaClient import type as javaType
+    cls = loadClass("permissions.dex", fqcn, ctx.getClass().getClassLoader())
+    if cls is None:
+        return None, None
+    string = javaType("java.lang.String")
+    types = {"init": (javaType("android.content.Context"),), "check": (string, string),
+             "gateUsed": (string, string, string),
+             "gateBlocked": (string, string, string)}
+    return ctx, {name: cls.getMethod(name, *types.get(name, ())) for name in names}
 
 
 def backend():
-    global methods, loadFailed
-    if methods is not None:
+    global methods, methodsDex
+    if methods is not None and methodsDex == const.dex:
         return methods
+    if time.monotonic() < backendFailedAt.get("backend", 0):
+        return None
+    methods = None
     try:
-        from org.telegram.messenger import ApplicationLoader
-        ctx = ApplicationLoader.applicationContext
-        if not ctx:
+        ctx, loaded = loadBackend("com.quanta.permissions.QuantaPermissions",
+                                  ("init", "check", "currentPlugin"), True)
+        if loaded is None:
             return None
-        from core.dexstore import isReady
-        from core.const import dex
-        if not isReady(dex):
-            return None
-        from java import jclass
-        appLoader = ctx.getClass().getClassLoader()
-        cls = loadClass("classes11.dex", "com.quanta.plugins.QuantaPermissions", appLoader)
-        String = jclass("java.lang.String").getClass()
-        Context = jclass("android.content.Context").getClass()
-        Integer = jclass("java.lang.Integer")
-        m = {
-            "init": cls.getMethod("init", Context),
-            "getStoredCsv": cls.getMethod("getStoredCsv", String),
-            "setGranted": cls.getMethod("setGranted", String, String),
-            "grant": cls.getMethod("grant", String, String),
-            "revoke": cls.getMethod("revoke", String, String),
-            "getEffectiveCsv": cls.getMethod("getEffectiveCsv", String),
-            "getLevel": cls.getMethod("getLevel", String),
-            "setLevel": cls.getMethod("setLevel", String, Integer.TYPE),
-            "has": cls.getMethod("has", String, String),
-            "check": cls.getMethod("check", String, String),
-            "deny": cls.getMethod("deny", String, String),
-            "isDenied": cls.getMethod("isDenied", String, String),
-            "clear": cls.getMethod("clear", String),
-            "getFingerprint": cls.getMethod("getFingerprint", String),
-            "setFingerprint": cls.getMethod("setFingerprint", String, String),
-            "pushCurrent": cls.getMethod("pushCurrent", String),
-            "popCurrent": cls.getMethod("popCurrent"),
-            "currentPlugin": cls.getMethod("currentPlugin"),
-            "Integer": Integer,
-        }
-        m["init"].invoke(None, ctx)
-        methods = m
-        return m
+        loaded["init"].invoke(None, ctx)
+        methods, methodsDex = loaded, const.dex
+        return methods
     except Exception as ex:
-        if not loadFailed:
-            loadFailed = True
-            e(f"permissions: backend load failed: {ex}")
+        backendFailedAt["backend"] = time.monotonic() + 5
+        e(f"permissions: backend load failed: {ex}")
         return None
-
-
-def parseCsv(csv):
-    if not csv:
-        return []
-    return [part.strip() for part in str(csv).split(",") if part.strip()]
-
-
-def invokeVoid(name, *args):
-    m = backend()
-    if m is not None:
-        m[name].invoke(None, *args)
-
-
-def stored(pluginId):
-    m = backend()
-    if m is None:
-        return None
-    raw = m["getStoredCsv"].invoke(None, pluginId)
-    if raw is None:
-        return None
-    return parseCsv(raw)
-
-
-def setGranted(pluginId, perms):
-    if not _mutationCallerOk():
-        return
-    invokeVoid("setGranted", pluginId, ",".join(perms))
-
-
-def grant(pluginId, perm):
-    if not _mutationCallerOk():
-        return
-    invokeVoid("grant", pluginId, perm)
-
-
-def revoke(pluginId, perm):
-    if not _mutationCallerOk():
-        return
-    invokeVoid("revoke", pluginId, perm)
-
-
-def effective(pluginId):
-    m = backend()
-    if m is None:
-        return [UI]
-    return parseCsv(m["getEffectiveCsv"].invoke(None, pluginId))
-
-
-def getLevel(pluginId):
-    if not masterOn():
-        return TRUSTED
-    m = backend()
-    if m is None:
-        return ISOLATED
-    try:
-        return int(m["getLevel"].invoke(None, pluginId))
-    except Exception:
-        return ISOLATED
-
-
-def setLevel(pluginId, level):
-    if not _mutationCallerOk():
-        return
-    m = backend()
-    if m is not None:
-        m["setLevel"].invoke(None, pluginId, m["Integer"](int(level)))
 
 
 def checkPermission(pluginId, perm):
     if not masterOn():
         return True
-    m = backend()
+    m = methods if methodsDex == const.dex else backend()
     if m is None:
         return perm == UI
     try:
@@ -184,384 +185,68 @@ def checkPermission(pluginId, perm):
         return perm == UI
 
 
-def deny(pluginId, perm):
-    if not _mutationCallerOk():
-        return
-    invokeVoid("deny", pluginId, perm)
+scanMethods = None
+scanMethodsDex = None
 
 
-def isDenied(pluginId, perm):
-    if not masterOn():
-        return False
-    m = backend()
+def scanBackend():
+    global scanMethods, scanMethodsDex
+    if scanMethods is not None and scanMethodsDex == const.dex:
+        return scanMethods
+    if time.monotonic() < backendFailedAt.get("scan", 0):
+        return None
+    scanMethods = None
+    try:
+        _, loaded = loadBackend("com.quanta.permissions.QuantaPermissionsScan",
+                                ("clearTransientState",), True)
+        if loaded is None:
+            return None
+        scanMethods, scanMethodsDex = loaded, const.dex
+        return scanMethods
+    except Exception as ex:
+        backendFailedAt["scan"] = time.monotonic() + 5
+        e(f"[permissions] scan backend load failed: {ex}")
+        return None
+
+
+def clearTransientState():
+    m = scanMethods if scanMethodsDex == const.dex else (None if const.closed else scanBackend())
     if m is None:
-        return False
-    return bool(m["isDenied"].invoke(None, pluginId, perm))
-
-
-def clear(pluginId):
-    if not _mutationCallerOk():
-        return
-    invokeVoid("clear", pluginId)
-
-
-def scan_signature(path):
-    sig = scanSignature(path)
-    if sig is None:
-        return None
-    if isinstance(sig[0], tuple):
-        return ";".join(":".join(str(part) for part in entry) for entry in sig)
-    return ":".join(str(part) for part in sig)
-
-
-def storedFingerprint(pluginId):
-    m = backend()
-    if m is None:
-        return None
-    return m["getFingerprint"].invoke(None, pluginId)
-
-
-def setFingerprint(pluginId, fingerprint):
-    if not _mutationCallerOk():
-        return
-    if fingerprint:
-        invokeVoid("setFingerprint", pluginId, fingerprint)
-
-
-def scanFiles(path):
-    if os.path.isdir(path):
-        out = []
-        for root, dirs, files in os.walk(path):
-            dirs[:] = [d for d in dirs if d != "__pycache__"]
-            for fn in files:
-                out.append(os.path.join(root, fn))
-        return out
-    return [path]
-
-
-def scanSignature(path):
-    def entry(fp):
-        st = os.stat(fp)
-        digest = "big"
-        if statmod.S_ISREG(st.st_mode):
-            h = hashlib.sha256()
-            with open(fp, "rb") as fh:
-                while True:
-                    chunk = fh.read(65536)
-                    if not chunk:
-                        break
-                    h.update(chunk)
-            digest = h.hexdigest()[:16]
-        return (st.st_size, digest)
-
-    try:
-        if os.path.isdir(path):
-            sig = []
-            for fp in scanFiles(path):
-                sig.append((os.path.basename(fp),) + entry(fp))
-            return tuple(sorted(sig)) if sig else None
-        return entry(path)
-    except Exception:
-        return None
-
-
-engineStatementPerms = {
-    "network": NETWORK,
-    "webview_bridge": NETWORK,
-    "device_id_upload": NETWORK,
-    "traffic_interception": NETWORK,
-    "files": FILES,
-    "telegram_files": FILES,
-    "exfiltrate_files": FILES,
-    "media_library": FILES,
-    "messages_read": MESSAGES_READ,
-    "exfiltrate_messages": MESSAGES_READ,
-    "telegram_leak": MESSAGES_READ,
-    "contacts": MESSAGES_READ,
-    "typed_text": MESSAGES_READ,
-    "notifications": MESSAGES_READ,
-    "session_data": MESSAGES_READ,
-    "telegram_api": MESSAGES_READ,
-    "sensitive_requests": MESSAGES_READ,
-    "intercepts_requests": MESSAGES_READ,
-    "session_via_telegram": MESSAGES_READ,
-    "messages_send": MESSAGES_SEND,
-    "messages_delete": MESSAGES_SEND,
-    "forward_messages": MESSAGES_SEND,
-    "java_hooks": HOOKS,
-    "intents": INTENTS,
-    "native_code": NATIVE,
-}
-
-engineScanCache = {}
-scanCacheLock = threading.Lock()
-scanCacheLoaded = False
-
-
-def scanCachePath():
-    try:
-        from file_utils import get_files_dir
-        base = get_files_dir()
-        if not base:
-            return None
-        return os.path.join(base, "quanta", "scan_cache.json")
-    except Exception:
-        return None
-
-
-def scanCacheLoad():
-    global scanCacheLoaded
-    if scanCacheLoaded:
-        return
-    with scanCacheLock:
-        if scanCacheLoaded:
-            return
-        try:
-            path = scanCachePath()
-            if not path or not os.path.exists(path):
-                return
-            with open(path) as f:
-                data = json.load(f)
-            if not isinstance(data, dict):
-                return
-            entries = data.get("entries")
-            if not isinstance(entries, list):
-                return
-            loaded = 0
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    continue
-                entryPath = entry.get("path")
-                sig = entry.get("sig")
-                rows = entry.get("rows")
-                if not isinstance(entryPath, str) or not isinstance(sig, list) or not isinstance(rows, list):
-                    continue
-                if sig and isinstance(sig[0], list):
-                    sigKey = tuple(tuple(part) for part in sig)
-                elif len(sig) == 2:
-                    sigKey = tuple(sig)
-                else:
-                    continue
-                engineScanCache[(entryPath, sigKey)] = [tuple(row) for row in rows if isinstance(row, list) and len(row) == 4]
-                loaded += 1
-            i(f"[permissions] scan cache loaded: {loaded} entries @ {path}")
-        except Exception as ex:
-            e(f"[permissions] scan cache load failed, starting empty: {ex}")
-        finally:
-            scanCacheLoaded = True
-
-
-def scanCacheSave():
-    if not scanCacheLoaded:
+        i("[memory] permissions transient clear skipped, scan backend not cached")
         return
     try:
-        path = scanCachePath()
-        if not path:
-            return
-        with scanCacheLock:
-            entries = [{"path": key[0], "sig": key[1], "rows": value} for key, value in engineScanCache.items()]
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            tmp = path + ".tmp"
-            with open(tmp, "w") as f:
-                f.write(json.dumps({"entries": entries}))
-            os.replace(tmp, path)
-        i(f"[permissions] scan cache saved: {len(entries)} entries @ {path}")
+        m["clearTransientState"].invoke(None)
+        i("[memory] permissions transient clear ok")
     except Exception as ex:
-        e(f"[permissions] scan cache save failed: {ex}")
+        e(f"[memory] permissions transient clear failed: {ex}")
 
 
-def scanCachePut(key, rows):
-    engineScanCache[key] = list(rows)
-    for oldKey in [k for k in engineScanCache if k[0] == key[0] and k != key]:
-        del engineScanCache[oldKey]
-    scanCacheSave()
-
-
-def rowsToNeeds(rows):
-    return {engineStatementPerms[row[0]] for row in rows if row[0] in engineStatementPerms}
-
-
-def engineReportRows(result):
-    try:
-        if result is None:
-            e("[permissions] engine analysis returned no result")
-            return None
-        from java import jclass
-        analyzerCls = jclass("com.exteragram.messenger.plugins.analyzer.PluginAnalyzer")
-        status = result.getStatus()
-        if status != analyzerCls.STATUS_DONE:
-            try:
-                msg = result.getMessage()
-            except Exception:
-                msg = None
-            e(f"[permissions] engine analysis status {status}: {msg}")
-            return None
-        report = result.getReport()
-        if report is None:
-            e("[permissions] engine analysis done but report is None")
-            return None
-        try:
-            catalog = report.getCatalog()
-        except Exception:
-            catalog = None
-        if catalog is None:
-            try:
-                catalog = jclass("com.exteragram.messenger.plugins.analyzer.AnalysisCatalog").Companion.getBundled()
-            except Exception:
-                catalog = None
-        rows = []
-        stmts = report.getStatements()
-        for idx in range(stmts.size()):
-            stmt = stmts.get(idx)
-            if catalog is not None:
-                try:
-                    name = str(catalog.name(stmt))
-                    desc = str(catalog.description(stmt))
-                except Exception:
-                    name = str(stmt.getTitle())
-                    desc = ""
-            else:
-                name = str(stmt.getTitle())
-                desc = ""
-            rows.append((str(stmt.getId()), int(stmt.getSeverity()), name, desc))
-        return rows
-    except Exception as ex:
-        e(f"[permissions] engine report parse failed: {ex}")
-        return None
-
-
-def engineAnalysisNeeds(pid, path):
-    if not pid or not path or not os.path.isfile(path):
-        e(f"[permissions] engine analysis skipped, no file for {pid}: {path}")
-        return None
-    scanCacheLoad()
-    sig = scanSignature(path)
-    if sig is None:
-        e(f"[permissions] engine analysis skipped, no signature for {pid}")
-        return None
-    key = (str(path), sig)
-    if key in engineScanCache:
-        cached = engineScanCache[key]
-        return rowsToNeeds(cached) if cached is not None else None
-    try:
-        from java import jclass
-        analyzerCls = jclass("com.exteragram.messenger.plugins.analyzer.PluginAnalyzer")
-        requestCls = jclass("com.exteragram.messenger.plugins.analyzer.PluginAnalyzer$Request")
-    except Exception as ex:
-        e(f"[permissions] engine analyzer unavailable: {ex}")
-        return None
-    event = threading.Event()
-    holder = []
-    try:
-        from extera_utils.classes import Base, java_subclass, joverride
-        Object = jclass("java.lang.Object")
-        Function1 = jclass("kotlin.jvm.functions.Function1")
-
-        @java_subclass(Object, Function1)
-        class EngineCallback(Base):
-            @joverride("invoke", ["java.lang.Object"])
-            def invoke(self, result):
-                try:
-                    rows = engineReportRows(result)
-                    if rows is not None:
-                        scanCachePut(key, rows)
-                        needs = rowsToNeeds(rows)
-                        holder.append(needs)
-                        i(f"[permissions] engine analysis cached for {pid}: {sorted(needs)}")
-                except Exception:
-                    pass
-                finally:
-                    event.set()
-                return None
-
-        javaCallback = EngineCallback.new_instance().java
-    except Exception as ex:
-        e(f"[permissions] engine callback build failed: {ex}")
-        return None
-    try:
-        request = requestCls(str(path), os.path.basename(str(path)), None, True)
-        analyzerCls.INSTANCE.analyze(request, javaCallback)
-    except Exception as ex:
-        e(f"[permissions] engine analyze call failed: {ex}")
-        return None
-    if not event.wait(15):
-        i(f"[permissions] engine analysis timed out for {pid}")
-        return None
-    if not holder:
-        e(f"[permissions] engine analysis for {pid} finished with no result")
-        return None
-    i(f"[permissions] engine analysis for {pid}: {sorted(holder[0])}")
-    return holder[0]
-
-
-def cachedRows(pid, path):
-    if not pid or not path or not os.path.isfile(path):
-        return None
-    scanCacheLoad()
-    sig = scanSignature(path)
-    if sig is None:
-        return None
-    cached = engineScanCache.get((str(path), sig))
-    return list(cached) if cached is not None else None
-
-
-def prefetchNeeds(pid, path, onDone=None, plugin=None):
-    rows = cachedRows(pid, path)
-    cached = rowsToNeeds(rows) if rows is not None else None
-    if cached is not None:
-        if onDone is not None and not getattr(plugin, "closed", False):
-            try:
-                onDone(cached)
-            except Exception:
-                pass
-        return cached
-
-    def run():
-        result = None
-        try:
-            result = engineAnalysisNeeds(pid, path)
-        except Exception as ex:
-            e(f"[permissions] engine prefetch failed for {pid}: {ex}")
-        if onDone is not None and not getattr(plugin, "closed", False):
-            try:
-                onDone(result)
-            except Exception:
-                pass
-
-    try:
-        threading.Thread(target=run, daemon=True).start()
-    except Exception as ex:
-        e(f"[permissions] engine prefetch start failed for {pid}: {ex}")
-    return None
-
-
-def _quantaPluginFilePath():
-    global _quantaPluginFile
-    if _quantaPluginFile is not None:
-        return _quantaPluginFile
+def quantaPluginFilePath():
+    global quantaPluginFile, quantaPluginPrefix
+    if quantaPluginFile is not None:
+        return quantaPluginFile
     try:
         from com.exteragram.messenger.plugins import PluginsController
         qpath = PluginsController.getInstance().getPluginPath("quanta")
         if qpath:
-            _quantaPluginFile = str(qpath)
+            quantaPluginFile = str(qpath).replace("\\", "/")
+            quantaPluginPrefix = quantaPluginFile.rstrip("/") + "/"
     except Exception:
         pass
-    return _quantaPluginFile
+    return quantaPluginFile
 
 
 def isQuantaFile(path):
     try:
-        qfile = _quantaPluginFilePath()
         if not path or not isinstance(path, str):
             return False
         norm = path.replace("\\", "/")
+        qfile = quantaPluginFilePath()
         if qfile:
-            qf = qfile.replace("\\", "/")
-            if norm == qf or norm.startswith(qf.rstrip("/") + "/"):
-                return True
-        if "/quanta/" in norm:
-            return True
-        return False
+            root = qfile.rsplit("/", 1)[0]
+            return norm == qfile or norm.startswith(root + "/quanta/") \
+                or norm.startswith(root + "/ElyxPlugins/quanta/")
+        return "/ElyxPlugins/quanta/" in norm or norm.endswith("/plugins/quanta.py")
     except Exception:
         return False
 
@@ -574,44 +259,18 @@ def callerFile(frame):
         return ""
 
 
-def _markCallerOk(funcName):
+def mutationCallerOk():
     try:
-        import sys
-        caller = sys._getframe(2)
-        if caller is None:
-            return False
-        if caller.f_code.co_name != funcName:
-            return False
-        return isQuantaFile(callerFile(caller))
-    except Exception:
-        return False
-
-
-def _mutationCallerOk():
-    try:
-        import sys
         caller = sys._getframe(2)
         if caller is None:
             return False
         return isQuantaFile(callerFile(caller))
     except Exception:
         return False
-
-
-def markPush(pluginId):
-    if not _markCallerOk("before_hooked_method"):
-        return
-    invokeVoid("pushCurrent", pluginId)
-
-
-def markPop():
-    if not _markCallerOk("after_hooked_method"):
-        return
-    invokeVoid("popCurrent")
 
 
 def markCurrent():
-    m = backend()
+    m = methods if methodsDex == const.dex else backend()
     if m is None:
         return None
     try:
@@ -620,87 +279,42 @@ def markCurrent():
         return None
 
 
-loggedFirst = set()
+def logBackend():
+    global logMethods, logMethodsDex
+    if logMethods is not None and logMethodsDex == const.dex:
+        return logMethods
+    if time.monotonic() < backendFailedAt.get("log", 0):
+        return None
+    try:
+        _, loaded = loadBackend("com.quanta.permissions.QuantaPermissionsLog",
+                                ("gateUsed", "gateBlocked"))
+        if loaded is None:
+            return None
+        logMethods, logMethodsDex = loaded, const.dex
+        return logMethods
+    except Exception:
+        backendFailedAt["log"] = time.monotonic() + 5
+        return None
 
 
 def logUse(pluginId, perm, detail=None):
-    if not masterOn():
+    key = (str(pluginId), str(perm))
+    if key in loggedUses:
         return
-    try:
-        key = (pluginId, perm)
-        if key not in loggedFirst:
-            loggedFirst.add(key)
-            i(f"[PermissionGate] {pluginId} used {perm} (logged)" + (f" {detail}" if detail else ""))
-    except Exception:
-        pass
+    methods = logBackend()
+    if methods is not None:
+        loggedUses.add(key)
+        methods["gateUsed"].invoke(
+            None, key[0], key[1],
+            None if detail is None else str(detail))
 
 
 def logBlocked(pluginId, perm, detail=None):
-    if not masterOn():
-        return
-    recordBlocked(pluginId, perm)
-    try:
-        key = (pluginId, perm)
-        if key not in loggedFirst:
-            loggedFirst.add(key)
-            i(f"[PermissionGate] blocked {perm} use by {pluginId}" + (f" {detail}" if detail else ""))
-    except Exception:
-        pass
-
-
-blockedCache = {}
-blockedFlushAt = {}
-BLOCKED_MAX = 5
-BLOCKED_FLUSH_SEC = 60
-
-
-def loadBlocked(pluginId):
-    try:
-        raw = settings.get(f"perm_blocked_{pluginId}", None)
-        if not isinstance(raw, list):
-            return []
-        return [[entry[0], int(entry[1]), int(entry[2])] for entry in raw if isinstance(entry, list) and len(entry) == 3 and isinstance(entry[0], str)][:BLOCKED_MAX]
-    except Exception:
-        return []
-
-
-def recordBlocked(pluginId, perm):
-    try:
-        now = int(time.time())
-        entries = blockedCache.get(pluginId)
-        if entries is None:
-            entries = blockedCache[pluginId] = loadBlocked(pluginId)
-        for entry in entries:
-            if entry[0] == perm:
-                entry[1] += 1
-                entry[2] = now
-                break
-        else:
-            entries.insert(0, [perm, 1, now])
-        del entries[BLOCKED_MAX:]
-        if now - blockedFlushAt.get(pluginId, 0) >= BLOCKED_FLUSH_SEC:
-            blockedFlushAt[pluginId] = now
-            settings.set(f"perm_blocked_{pluginId}", [list(entry) for entry in entries], reload_settings=False)
-    except Exception:
-        pass
-
-
-def blockedRecords(pluginId):
-    entries = blockedCache.get(pluginId)
-    if entries is None:
-        entries = blockedCache[pluginId] = loadBlocked(pluginId)
-    return [tuple(entry) for entry in entries]
-
-
-def clearBlocked(pluginId, perm):
-    try:
-        entries = blockedCache.get(pluginId)
-        if entries is None:
-            entries = blockedCache[pluginId] = loadBlocked(pluginId)
-        entries[:] = [entry for entry in entries if entry[0] != perm]
-        settings.set(f"perm_blocked_{pluginId}", [list(entry) for entry in entries], reload_settings=False)
-    except Exception:
-        pass
+    methods = logBackend()
+    if methods is not None:
+        methods["gateBlocked"].invoke(
+            None, str(pluginId), str(perm),
+            None if detail is None else str(detail))
 
 
 EXT_ROOTS = ("/storage/", "/sdcard/", "/mnt/sdcard/", "/mnt/media_rw/")
@@ -711,22 +325,152 @@ def extPath(p):
         ap = os.fsdecode(os.fspath(p))
     except Exception:
         return False
+    if ap.startswith(EXT_ROOTS):
+        return ".." not in ap or os.path.abspath(ap).startswith(EXT_ROOTS)
     if ".." in ap or not ap.startswith("/"):
         ap = os.path.abspath(ap)
-    return ap.startswith(EXT_ROOTS) or ap + "/" in EXT_ROOTS
+        return ap.startswith(EXT_ROOTS) or ap + "/" in EXT_ROOTS
+    return ap + "/" in EXT_ROOTS
 
 
-def installPythonSinks(guard):
+def currentGuard(cap, frame, detail=None):
+    if sinkGuard is None:
+        return True
+    return sinkGuard(cap, frame, detail)
+
+
+def markSink(name, guarded, orig):
+    try:
+        guarded._quantaSinkName = name
+        guarded._quantaSinkOriginal = orig
+    except Exception:
+        pass
+    origSinks[name] = orig
+    guardedSinks[name] = guarded
+    return guarded
+
+
+def sinkOriginal(current, name):
+    if getattr(current, "_quantaSinkName", None) == name:
+        return getattr(current, "_quantaSinkOriginal", None)
+    return None
+
+
+def uninstallPythonSinks():
+    global sinkGuard, sinksInstalled, sinkOwnerCache
+    sinkGuard = None
+    restored = []
+    kept = []
+    try:
+        for name, owner, attr in sinkOwners():
+            current = getattr(owner, attr, None)
+            orig = origSinks.get(name)
+            if orig is None:
+                orig = sinkOriginal(current, name)
+            if orig is None:
+                continue
+            if current is guardedSinks.get(name) or sinkOriginal(current, name) is not None:
+                setattr(owner, attr, orig)
+                restored.append(name)
+                guardedSinks.pop(name, None)
+                origSinks.pop(name, None)
+            else:
+                kept.append(name)
+    except Exception as ex:
+        e(f"[permv2] python sinks uninstall failed: {ex}")
+    sinksInstalled = bool(kept)
+    if not kept:
+        sinkOwnerCache = None
+    i(f"[permv2] python sinks uninstall ok restored={restored} keptForeign={kept}")
+
+
+def sinkOwners():
+    global sinkOwnerCache
+    if sinkOwnerCache is not None:
+        return sinkOwnerCache
     import builtins
     import io
     import socket
-    import sys
+    owners = [("open", builtins, "open"), ("io.open", io, "open"),
+              ("listdir", os, "listdir"), ("scandir", os, "scandir"),
+              ("connect", socket.socket, "connect"),
+              ("connect_ex", socket.socket, "connect_ex"),
+              ("sendto", socket.socket, "sendto"),
+              ("os.open", os, "open"),
+              ("system", os, "system"), ("popen", os, "popen"),
+              ("posix_spawn", os, "posix_spawn"),
+              ("Thread.start", threading.Thread, "start")]
+    try:
+        import subprocess
+        owners.append(("Popen", subprocess, "Popen"))
+    except Exception:
+        pass
+    try:
+        import ctypes
+        owners.append(("CDLL", ctypes, "CDLL"))
+    except Exception:
+        pass
+    try:
+        from base_plugin import BasePlugin
+        owners += [(name, BasePlugin, name) for name in
+                   ("hook_method", "hook_all_methods", "hook_all_constructors")]
+    except Exception:
+        pass
+    owners = [(name, owner, attr) for name, owner, attr in owners
+              if hasattr(owner, attr)]
+    if {"Popen", "CDLL", "hook_method"} <= {name for name, _, _ in owners}:
+        sinkOwnerCache = owners
+    return owners
 
-    origOpen = builtins.open
-    origListdir = os.listdir
-    origScandir = os.scandir
-    origConnect = socket.socket.connect
-    origConnectEx = socket.socket.connect_ex
+
+def repairSinks():
+    if not sinksInstalled or const.closed:
+        return []
+    scanThreads(None)
+    replaced = [name for name, owner, attr in sinkOwners()
+                if name in guardedSinks
+                and getattr(owner, attr, None) is not guardedSinks[name]
+                and sinkOriginal(getattr(owner, attr, None), name) is None]
+    if replaced:
+        e(f"[permv2] integrity python sinks replaced={replaced}")
+        for name, owner, attr in sinkOwners():
+            if name in replaced:
+                setattr(owner, attr, guardedSinks[name])
+        i(f"[permv2] integrity python sinks re-armed={replaced}")
+    return replaced
+
+
+def installPythonSinks(guard, pidFromFrame=None):
+    global sinkGuard, sinksInstalled
+    sinkGuard = guard
+    if sinksInstalled and guardedSinks:
+        i("[permv2] python sinks install duplicate, guard updated")
+        if pidFromFrame is not None:
+            installThreadSink(pidFromFrame)
+        return True
+    import builtins
+    import io
+    import socket
+
+    currentCore = {"open": builtins.open, "io.open": io.open,
+                   "listdir": os.listdir, "scandir": os.scandir,
+                   "connect": socket.socket.connect,
+                   "connect_ex": socket.socket.connect_ex,
+                   "sendto": socket.socket.sendto, "os.open": os.open}
+    adopted = {}
+    for name, current in currentCore.items():
+        orig = sinkOriginal(current, name)
+        if orig is not None:
+            adopted[name] = markSink(name, current, orig)
+    if adopted:
+        i(f"[permv2] python sinks adopted existing={sorted(adopted)}")
+    origOpen = sinkOriginal(builtins.open, "open") or builtins.open
+    origListdir = sinkOriginal(os.listdir, "listdir") or os.listdir
+    origScandir = sinkOriginal(os.scandir, "scandir") or os.scandir
+    origConnect = sinkOriginal(socket.socket.connect, "connect") or socket.socket.connect
+    origConnectEx = sinkOriginal(socket.socket.connect_ex, "connect_ex") or socket.socket.connect_ex
+    origSendto = sinkOriginal(socket.socket.sendto, "sendto") or socket.socket.sendto
+    origOsOpen = sinkOriginal(os.open, "os.open") or os.open
 
     def callerFrame():
         try:
@@ -742,50 +486,196 @@ def installPythonSinks(guard):
         except Exception:
             return None
 
-    def guardedOpen(file, *args, **kwargs):
-        if extPath(file) and not guard(FILES, callerFrame(), str(file)):
-            raise PermissionError("Quanta: files permission not granted")
-        return origOpen(file, *args, **kwargs)
+    def fileGuard(orig):
+        def guarded(path=".", *args, **kwargs):
+            if masterSwitchOn and extPath(path) and sinkGuard is not None and not sinkGuard(FILES, callerFrame(), str(path)):
+                raise PermissionError("Quanta: files permission not granted")
+            return orig(path, *args, **kwargs)
+        return guarded
 
-    def guardedListdir(path="."):
-        if extPath(path) and not guard(FILES, callerFrame(), str(path)):
-            raise PermissionError("Quanta: files permission not granted")
-        return origListdir(path)
+    def connectGuard(orig):
+        def guarded(sock, address):
+            if masterSwitchOn and sinkGuard is not None and not sinkGuard(NETWORK, callerFrame(), connectDetail(address)):
+                raise OSError("Quanta: network permission not granted")
+            return orig(sock, address)
+        return guarded
 
-    def guardedScandir(path="."):
-        if extPath(path) and not guard(FILES, callerFrame(), str(path)):
-            raise PermissionError("Quanta: files permission not granted")
-        return origScandir(path)
+    guardedOpen = adopted.get("open") or markSink("open", fileGuard(origOpen), origOpen)
+    markSink("io.open", guardedOpen, origOpen)
+    guardedListdir = adopted.get("listdir") or markSink("listdir", fileGuard(origListdir), origListdir)
+    guardedScandir = adopted.get("scandir") or markSink("scandir", fileGuard(origScandir), origScandir)
+    guardedConnect = adopted.get("connect") or markSink("connect", connectGuard(origConnect), origConnect)
+    guardedConnectEx = adopted.get("connect_ex") or markSink("connect_ex", connectGuard(origConnectEx), origConnectEx)
 
-    def guardedConnect(sock, address):
-        if not guard(NETWORK, callerFrame(), connectDetail(address)):
-            raise OSError("Quanta: network permission not granted")
-        return origConnect(sock, address)
+    def sendtoGuard(orig):
+        def guarded(sock, data, *args, **kwargs):
+            address = args[-1] if args else kwargs.get("address")
+            if masterSwitchOn and sinkGuard is not None and not sinkGuard(NETWORK, callerFrame(), connectDetail(address)):
+                raise OSError("Quanta: network permission not granted")
+            return orig(sock, data, *args, **kwargs)
+        return guarded
 
-    def guardedConnectEx(sock, address):
-        if not guard(NETWORK, callerFrame(), connectDetail(address)):
-            raise OSError("Quanta: network permission not granted")
-        return origConnectEx(sock, address)
-
+    guardedSendto = adopted.get("sendto") or markSink("sendto", sendtoGuard(origSendto), origSendto)
+    guardedOsOpen = adopted.get("os.open") or markSink("os.open", fileGuard(origOsOpen), origOsOpen)
     builtins.open = guardedOpen
     io.open = guardedOpen
     os.listdir = guardedListdir
     os.scandir = guardedScandir
     socket.socket.connect = guardedConnect
     socket.socket.connect_ex = guardedConnectEx
+    socket.socket.sendto = guardedSendto
+    os.open = guardedOsOpen
+
+    if pidFromFrame is not None:
+        installThreadSink(pidFromFrame)
+
+    def nativeDetail(cmd):
+        try:
+            if isinstance(cmd, (list, tuple)) and cmd:
+                return os.path.basename(str(cmd[0]))
+            parts = str(cmd).split()
+            return parts[0] if parts else None
+        except Exception:
+            return None
+
+    def guardedNative(cmd):
+        if masterSwitchOn and not currentGuard(NATIVE, callerFrame(), nativeDetail(cmd)):
+            raise OSError("Quanta: native permission not granted")
+
+    for sinkName in ("system", "popen", "posix_spawn"):
+        if not hasattr(os, sinkName):
+            i(f"[permv2] optional sink absent os.{sinkName}, skipped")
+            continue
+        currentNative = getattr(os, sinkName)
+        origNative = sinkOriginal(currentNative, sinkName)
+        if origNative is not None:
+            markSink(sinkName, currentNative, origNative)
+            continue
+        origNative = currentNative
+
+        def guardedOsNative(*args, _orig=origNative, **kwargs):
+            guardedNative(args[0] if args else None)
+            return _orig(*args, **kwargs)
+
+        markSink(sinkName, guardedOsNative, origNative)
+        setattr(os, sinkName, guardedOsNative)
+    try:
+        import subprocess
+
+        if not hasattr(subprocess, "Popen"):
+            raise AttributeError("subprocess.Popen absent")
+        origPopen = sinkOriginal(subprocess.Popen, "Popen")
+        if origPopen is not None:
+            markSink("Popen", subprocess.Popen, origPopen)
+            raise RuntimeError("adopted existing Popen sink")
+        origPopen = subprocess.Popen
+
+        class GuardedPopen(origPopen):
+            def __init__(self, args, *a, **kw):
+                if masterSwitchOn and not currentGuard(NATIVE, callerFrame(), nativeDetail(args)):
+                    raise OSError("Quanta: native permission not granted")
+                super().__init__(args, *a, **kw)
+
+        markSink("Popen", GuardedPopen, origPopen)
+        subprocess.Popen = GuardedPopen
+    except RuntimeError as ex:
+        i(f"[permv2] {ex}")
+    except Exception as ex:
+        e(f"[permissions] install subprocess guard failed: {ex}")
     try:
         import ctypes
 
+        if not hasattr(ctypes, "CDLL"):
+            raise AttributeError("ctypes.CDLL absent")
+        origCDLL = sinkOriginal(ctypes.CDLL, "CDLL")
+        if origCDLL is not None:
+            markSink("CDLL", ctypes.CDLL, origCDLL)
+            raise RuntimeError("adopted existing CDLL sink")
         origCDLL = ctypes.CDLL
 
         class GuardedCDLL(origCDLL):
             def __init__(self, name, *args, **kwargs):
-                if name and not guard(NATIVE, callerFrame(), os.path.basename(str(name))):
+                if name and masterSwitchOn and not currentGuard(NATIVE, callerFrame(), os.path.basename(str(name))):
                     raise OSError("Quanta: native permission not granted")
                 super().__init__(name, *args, **kwargs)
 
+        markSink("CDLL", GuardedCDLL, origCDLL)
         ctypes.CDLL = GuardedCDLL
+    except RuntimeError as ex:
+        i(f"[permv2] {ex}")
     except Exception as ex:
         e(f"[permissions] install native guard failed: {ex}")
-        pass
-    return True
+
+    try:
+        from base_plugin import BasePlugin
+
+        def hookTargetName(target):
+            try:
+                cls = target.getDeclaringClass()
+            except Exception:
+                cls = target
+            try:
+                return str(cls.getName())
+            except Exception:
+                return None
+
+        def hookAllowed(plugin, target):
+            pid = getattr(plugin, "id", None)
+            if not masterSwitchOn or not pid or pid == "quanta":
+                return True
+            name = hookTargetName(target)
+            if name and (name.startswith("com.quanta.")
+                         or name.startswith("de.robv.android.xposed.XposedBridge")):
+                logBlocked(pid, HOOKS, "reflection denylist " + name)
+                return False
+            if not checkPermission(pid, HOOKS):
+                logBlocked(pid, HOOKS, "install hook")
+                return False
+            logUse(pid, HOOKS, "install hook")
+            return True
+
+        for hookName in ("hook_method", "hook_all_methods", "hook_all_constructors"):
+            if not hasattr(BasePlugin, hookName):
+                i(f"[permv2] optional sink absent {hookName}, skipped")
+                continue
+            currentHook = getattr(BasePlugin, hookName)
+            origHook = sinkOriginal(currentHook, hookName)
+            if origHook is not None:
+                markSink(hookName, currentHook, origHook)
+                continue
+            origHook = currentHook
+
+            def guardedHook(plugin, target, *args, _orig=origHook, **kwargs):
+                if not hookAllowed(plugin, target):
+                    return None
+                return _orig(plugin, target, *args, **kwargs)
+
+            markSink(hookName, guardedHook, origHook)
+            setattr(BasePlugin, hookName, guardedHook)
+        i("[permv2] hook sink installed base_plugin")
+    except Exception as ex:
+        e(f"[permissions] install hook guard failed: {ex}")
+    sinksInstalled = bool(guardedSinks)
+    i(f"[permv2] python sinks install ok sinks={sorted(guardedSinks)}")
+    return sinksInstalled
+
+
+def clearCaches():
+    global methods, methodsDex, scanMethods, scanMethodsDex
+    global logMethods, logMethodsDex, sinkOwnerCache, masterSwitchOn
+    methods = None
+    methodsDex = None
+    scanMethods = None
+    scanMethodsDex = None
+    logMethods = None
+    logMethodsDex = None
+    sinkOwnerCache = None
+    masterSwitchOn = False
+    backendFailedAt.clear()
+    loggedUses.clear()
+    if sinksInstalled or guardedSinks:
+        i("[memory] permissions sink records retained until uninstall")
+    else:
+        origSinks.clear()
+        guardedSinks.clear()
+    i("[memory] permissions python caches cleared")
